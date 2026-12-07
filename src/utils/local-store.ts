@@ -373,13 +373,25 @@ export function recordLocalExchange(
   return full;
 }
 
-export function getLocalHistory(limit = 100, filter?: string): LocalExchangeRecord[] {
+export function getLocalHistoryPage(
+  limit = 100,
+  offset = 0,
+  filter?: string
+): { total_available: number; items: LocalExchangeRecord[] } {
   let items = [...historyItems].reverse();
   if (filter) {
     const f = filter.toLowerCase();
     items = items.filter((item) => item.request.url.toLowerCase().includes(f));
   }
-  return items.slice(0, limit);
+  const total_available = items.length;
+  return {
+    total_available,
+    items: items.slice(offset, offset + limit),
+  };
+}
+
+export function getLocalHistory(limit = 100, filter?: string): LocalExchangeRecord[] {
+  return getLocalHistoryPage(limit, 0, filter).items;
 }
 
 export function getLocalHistoryItem(id: number): LocalExchangeRecord | undefined {

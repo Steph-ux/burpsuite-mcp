@@ -19,7 +19,37 @@ export type EncodeFormat =
   | "gzip_base64";
 
 export type DecodeFormat = EncodeFormat | "jwt" | "auto";
+export type OutputEncoding = "utf8" | "hex" | "base64";
 export type HashAlgorithm = "md5" | "sha1" | "sha256" | "sha512";
+
+const VALID_OUTPUT_ENCODINGS: readonly OutputEncoding[] = ["utf8", "hex", "base64"];
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
+
+function formatDecodedBuffer(
+  buf: Buffer,
+  outputEncoding: OutputEncoding
+): { output: string; lossy_utf8: boolean; byte_length: number; hex?: string } {
+  if (outputEncoding === "hex") {
+    return { output: buf.toString("hex"), lossy_utf8: false, byte_length: buf.length };
+  }
+  if (outputEncoding === "base64") {
+    return { output: buf.toString("base64"), lossy_utf8: false, byte_length: buf.length };
+  }
+  try {
+    return {
+      output: strictUtf8.decode(buf),
+      lossy_utf8: false,
+      byte_length: buf.length,
+    };
+  } catch {
+    return {
+      output: buf.toString("utf8"),
+      lossy_utf8: true,
+      byte_length: buf.length,
+      hex: buf.toString("hex"),
+    };
+  }
+}
 
 const HTML_ENCODE_MAP: Record<string, string> = {
   "&": "&amp;",
@@ -38,6 +68,55 @@ const HTML_NAMED_DECODE: Record<string, string> = {
   nbsp: "\u00a0",
 };
 
+const VALID_ENCODE_FORMATS: readonly EncodeFormat[] = [
+  "base64",
+  "base64url",
+  "url",
+  "url_all",
+  "html",
+  "hex",
+  "unicode_escape",
+  "gzip_base64",
+];
+
+const VALID_DECODE_FORMATS: readonly DecodeFormat[] = [
+  "auto",
+  ...VALID_ENCODE_FORMATS,
+  "jwt",
+];
+
+const VALID_HASH_ALGORITHMS: readonly HashAlgorithm[] = [
+  "md5",
+  "sha1",
+  "sha256",
+  "sha512",
+];
+
+function decodeStrictBase64Alphabet(
+  input: string,
+  alphabetRegex: RegExp,
+  encoding: "base64" | "base64url"
+): Buffer {
+  const compact = input.trim();
+  if (compact.length === 0) return Buffer.alloc(0);
+  if (!alphabetRegex.test(compact)) {
+    throw new Error(`Invalid ${encoding} input: contains invalid characters.`);
+  }
+  if (compact.includes("=")) {
+    if (compact.length % 4 !== 0) {
+      throw new Error(`Invalid ${encoding} input: malformed padding length.`);
+    }
+  } else if (compact.length % 4 === 1) {
+    throw new Error(`Invalid ${encoding} input: invalid encoded length.`);
+  }
+  const normalized =
+    encoding === "base64url"
+      ? compact.replace(/-/g, "+").replace(/_/g, "/")
+      : compact;
+  const padLen = (4 - (normalized.length % 4)) % 4;
+  return Buffer.from(normalized + "=".repeat(padLen), "base64");
+}
+
 function encodeBase64Url(buf: Buffer): string {
   return buf
     .toString("base64")
@@ -46,13 +125,18 @@ function encodeBase64Url(buf: Buffer): string {
     .replace(/=+$/, "");
 }
 
+function decodeBase64(input: string): Buffer {
+  return decodeStrictBase64Alphabet(input, /^[A-Za-z0-9+/]*={0,2}$/, "base64");
+}
+
 function decodeBase64Url(input: string): Buffer {
-  const normalized = input.trim().replace(/-/g, "+").replace(/_/g, "/");
-  const padLen = (4 - (normalized.length % 4)) % 4;
-  return Buffer.from(normalized + "=".repeat(padLen), "base64");
+  return decodeStrictBase64Alphabet(input, /^[A-Za-z0-9_-]*={0,2}$/, "base64url");
 }
 
 function encodeValue(input: string, format: EncodeFormat): string {
+  if (typeof input !== "string") {
+    throw new Error("Invalid input: expected a string.");
+  }
   switch (format) {
     case "base64":
       return Buffer.from(input, "utf8").toString("base64");
@@ -78,6 +162,10 @@ function encodeValue(input: string, format: EncodeFormat): string {
     }
     case "gzip_base64":
       return gzipSync(Buffer.from(input, "utf8")).toString("base64");
+    default:
+      throw new Error(
+        `Unsupported encode format ("${String(format)}"): expected one of ${VALID_ENCODE_FORMATS.join(", ")}.`
+      );
   }
 }
 
@@ -151,40 +239,57 @@ function detectFormat(input: string): Exclude<DecodeFormat, "auto" | "url_all"> 
 
 function decodeValue(
   input: string,
-  format: DecodeFormat
-): { detected_format: string; output: unknown } {
+  format: DecodeFormat,
+  outputEncoding: OutputEncoding = "utf8"
+): {
+  detected_format: string;
+  output: unknown;
+  lossy_utf8?: boolean;
+  byte_length?: number;
+  hex?: string;
+} {
+  if (typeof input !== "string") {
+    throw new Error("Invalid input: expected a string.");
+  }
+  if (!VALID_DECODE_FORMATS.includes(format)) {
+    throw new Error(
+      `Unsupported decode format ("${String(format)}"): expected one of ${VALID_DECODE_FORMATS.join(", ")}.`
+    );
+  }
+  if (!VALID_OUTPUT_ENCODINGS.includes(outputEncoding)) {
+    throw new Error(
+      `Unsupported output_encoding ("${String(outputEncoding)}"): expected one of ${VALID_OUTPUT_ENCODINGS.join(", ")}.`
+    );
+  }
   const effective = format === "auto" ? detectFormat(input) : format;
 
   switch (effective) {
     case "jwt":
       return { detected_format: "jwt", output: decodeJwt(input) };
-    case "base64":
-      return {
-        detected_format: "base64",
-        output: Buffer.from(input.trim(), "base64").toString("utf8"),
-      };
-    case "base64url":
-      return {
-        detected_format: "base64url",
-        output: decodeBase64Url(input).toString("utf8"),
-      };
+    case "base64": {
+      const formatted = formatDecodedBuffer(decodeBase64(input), outputEncoding);
+      return { detected_format: "base64", ...formatted };
+    }
+    case "base64url": {
+      const formatted = formatDecodedBuffer(decodeBase64Url(input), outputEncoding);
+      return { detected_format: "base64url", ...formatted };
+    }
     case "url":
     case "url_all":
       return {
         detected_format: effective,
         output: decodeURIComponent(input.replace(/\+/g, " ")),
+        lossy_utf8: false,
       };
     case "html":
-      return { detected_format: "html", output: decodeHtmlEntities(input) };
+      return { detected_format: "html", output: decodeHtmlEntities(input), lossy_utf8: false };
     case "hex": {
       const clean = input.replace(/(?:0x|\\x|\s+)/gi, "");
       if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(clean)) {
         throw new Error("Invalid hex input.");
       }
-      return {
-        detected_format: "hex",
-        output: Buffer.from(clean, "hex").toString("utf8"),
-      };
+      const formatted = formatDecodedBuffer(Buffer.from(clean, "hex"), outputEncoding);
+      return { detected_format: "hex", ...formatted };
     }
     case "unicode_escape":
       return {
@@ -196,13 +301,12 @@ function decodeValue(
           }
           return String.fromCharCode(parseInt(quad!, 16));
         }),
+        lossy_utf8: false,
       };
     case "gzip_base64": {
-      const raw = Buffer.from(input.trim(), "base64");
-      return {
-        detected_format: "gzip_base64",
-        output: gunzipSync(raw).toString("utf8"),
-      };
+      const raw = decodeBase64(input);
+      const formatted = formatDecodedBuffer(gunzipSync(raw), outputEncoding);
+      return { detected_format: "gzip_base64", ...formatted };
     }
   }
 }
@@ -249,7 +353,8 @@ export const DECODER_TOOLS = [
   {
     name: "decoder_decode",
     description:
-      "Decode an encoded string (base64, base64url, url, html, hex, unicode_escape, gzip_base64, jwt, or auto-detect).",
+      "Decode an encoded string (base64, base64url, url, html, hex, unicode_escape, gzip_base64, jwt, or auto-detect). " +
+      "Supports output_encoding ('utf8', 'hex', 'base64') and flags lossy_utf8:true with raw hex when decoded bytes are not valid UTF-8.",
     inputSchema: {
       type: "object",
       properties: {
@@ -271,19 +376,34 @@ export const DECODER_TOOLS = [
           default: "auto",
           description: "Decoding format (default: auto).",
         },
+        output_encoding: {
+          type: "string",
+          enum: ["utf8", "hex", "base64"],
+          default: "utf8",
+          description: "Output representation for binary decoders (default: utf8).",
+        },
       },
       required: ["input"],
     },
     handler: async (
-      args: { input: string; format?: DecodeFormat },
+      args: { input: string; format?: DecodeFormat; output_encoding?: OutputEncoding },
       _burpClient?: BurpClient
     ) => {
       const format = args.format ?? "auto";
-      const { detected_format, output } = decodeValue(args.input, format);
+      const outputEncoding = args.output_encoding ?? "utf8";
+      const { detected_format, output, lossy_utf8, byte_length, hex } = decodeValue(
+        args.input,
+        format,
+        outputEncoding
+      );
       return {
         requested_format: format,
         detected_format,
+        output_encoding: outputEncoding,
         output,
+        ...(lossy_utf8 !== undefined ? { lossy_utf8 } : {}),
+        ...(byte_length !== undefined ? { byte_length } : {}),
+        ...(hex !== undefined ? { hex } : {}),
       };
     },
   },
@@ -308,7 +428,15 @@ export const DECODER_TOOLS = [
       args: { input: string; algorithm?: HashAlgorithm },
       _burpClient?: BurpClient
     ) => {
+      if (typeof args.input !== "string") {
+        throw new Error("Invalid input: expected a string.");
+      }
       const algorithm = args.algorithm ?? "sha256";
+      if (!VALID_HASH_ALGORITHMS.includes(algorithm)) {
+        throw new Error(
+          `Unsupported hash algorithm ("${String(algorithm)}"): expected one of ${VALID_HASH_ALGORITHMS.join(", ")}.`
+        );
+      }
       const digest = createHash(algorithm).update(args.input, "utf8").digest("hex");
       return {
         algorithm,

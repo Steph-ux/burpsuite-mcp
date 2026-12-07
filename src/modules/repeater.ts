@@ -17,6 +17,12 @@ import {
   getLocalHistoryItem,
   recordLocalExchange,
 } from "../utils/local-store.js";
+import {
+  assertPositiveInt,
+  assertValidHost,
+  assertValidPort,
+  detectBurpProxyError,
+} from "../utils/validation.js";
 
 // ---------------------------------------------------------------------------
 // Env / config helpers
@@ -130,14 +136,22 @@ async function sendHttpRequest(
   body: string;
   timing_ms: number;
   proxied: boolean;
+  via_proxy: boolean;
+  proxy_error?: boolean;
+  error?: string;
 }> {
+  const host = assertValidHost(opts.host, "host");
+  const port = assertValidPort(opts.port, "port");
+  if (typeof opts.use_https !== "boolean") {
+    throw new Error(`Invalid use_https (${String(opts.use_https)}): must be a boolean.`);
+  }
   const useProxy = opts.use_burp_proxy !== false;
   const { proxyUrl, rejectUnauthorized } = resolveProxySettings(burpClient);
   const agents = useProxy
     ? createProxyAgents(proxyUrl, rejectUnauthorized)
     : undefined;
 
-  const url = `${opts.use_https ? "https" : "http"}://${opts.host}:${opts.port}${opts.path}`;
+  const url = `${opts.use_https ? "https" : "http"}://${host}:${port}${opts.path}`;
 
   const config: AxiosRequestConfig = {
     method: opts.method.toUpperCase(),
@@ -158,10 +172,7 @@ async function sendHttpRequest(
   try {
     resp = await axios(config);
   } catch (err) {
-    // If Burp proxy isn't listening and user didn't explicitly forbid fallback,
-    // allow direct send? No: only fall back if proxy ECONNREFUSED? Better: surface or fallback?
-    // Keep explicit error when proxy explicitly requested unless direct fallback desired;
-    // actually for seamless Community experience, retry direct if proxy port is down & mark proxied=false.
+    // Retry direct when local proxy port is closed and mark proxied=false.
     if (useProxy && axios.isAxiosError(err) && err.code === "ECONNREFUSED") {
       proxied = false;
       const directCfg = { ...config };
@@ -184,12 +195,18 @@ async function sendHttpRequest(
   const bodyStr =
     typeof resp.data === "string" ? resp.data : JSON.stringify(resp.data);
 
+  const proxyError = proxied
+    ? detectBurpProxyError(resp.status, responseHeaders, bodyStr)
+    : null;
+  const effectiveStatus = proxyError ? 0 : resp.status;
+  const effectiveText = proxyError ?? resp.statusText;
+
   recordLocalExchange({
     source: "repeater",
     proxied,
     protocol: opts.use_https ? "https" : "http",
-    host: opts.host,
-    port: opts.port,
+    host,
+    port,
     path: opts.path,
     request: {
       method: opts.method.toUpperCase(),
@@ -198,8 +215,8 @@ async function sendHttpRequest(
       body: opts.body,
     },
     response: {
-      statusCode: resp.status,
-      statusMessage: resp.statusText,
+      statusCode: effectiveStatus,
+      statusMessage: effectiveText,
       headers: responseHeaders,
       body: bodyStr.slice(0, 50_000),
       mimeType: (responseHeaders["content-type"] ?? "").split(";")[0]?.trim() || "text/plain",
@@ -208,12 +225,14 @@ async function sendHttpRequest(
   });
 
   return {
-    status: resp.status,
-    status_text: resp.statusText,
+    status: effectiveStatus,
+    status_text: effectiveText,
     headers: responseHeaders,
     body: bodyStr,
     timing_ms,
     proxied,
+    via_proxy: proxied,
+    ...(proxyError ? { proxy_error: true, error: proxyError } : {}),
   };
 }
 
@@ -237,15 +256,14 @@ const repeaterSendRequest: McpTool = {
   name: "repeater_send_request",
   description:
     "Send a custom HTTP/HTTPS request to a target host, optionally routing it " +
-    "through the Burp proxy for interception and logging. The request and its " +
-    "full response (status, headers, body, timing) are stored in the in-memory " +
-    "Repeater history and can be retrieved later with repeater_get_item.",
+    "through the Burp proxy for interception and logging. Detects Burp Proxy HTML upstream " +
+    "error pages on dead ports/hosts (`proxy_error: true`, `status: 0`) and exposes `via_proxy`.",
   inputSchema: {
     type: "object",
     required: ["host", "port", "use_https", "method", "path", "headers"],
     properties: {
       host: { type: "string", description: "Target hostname or IP address." },
-      port: { type: "number", description: "Target TCP port (e.g. 80 or 443)." },
+      port: { type: "number", description: "Target TCP port (1-65535, e.g. 80 or 443)." },
       use_https: { type: "boolean", description: "Use TLS/HTTPS for the connection." },
       method: {
         type: "string",
@@ -278,13 +296,25 @@ const repeaterSendRequest: McpTool = {
     },
   },
   handler: async (args, burpClient) => {
+    const host = assertValidHost(args.host, "host");
+    const port = assertValidPort(args.port, "port");
+    if (typeof args.use_https !== "boolean") {
+      throw new Error(`Invalid use_https (${String(args.use_https)}): must be a boolean.`);
+    }
+    if (typeof args.method !== "string" || !args.method.trim()) {
+      throw new Error("Invalid method: must be a non-empty HTTP method.");
+    }
+    if (typeof args.path !== "string" || !args.path.trim()) {
+      throw new Error("Invalid path: must be a non-empty path string.");
+    }
+
     const id = randomUUID();
     const request: RepeaterEntry["request"] = {
-      host: args.host as string,
-      port: args.port as number,
-      use_https: args.use_https as boolean,
-      method: (args.method as string).toUpperCase(),
-      path: args.path as string,
+      host,
+      port,
+      use_https: args.use_https,
+      method: args.method.trim().toUpperCase(),
+      path: args.path,
       headers: (args.headers as Record<string, string>) ?? {},
       body: args.body as string | undefined,
     };
@@ -307,15 +337,18 @@ const repeaterSendRequest: McpTool = {
         burpClient
       );
 
-      entry.sent = true;
+      entry.sent = !resp.proxy_error;
+      if (resp.error) entry.error = resp.error;
       entry.response = resp;
       repeaterHistory.set(id, entry);
 
       return {
         id,
         proxied: resp.proxied,
+        via_proxy: resp.via_proxy,
         status: resp.status,
         status_text: resp.status_text,
+        ...(resp.proxy_error ? { proxy_error: true, error: resp.error } : {}),
         headers: resp.headers,
         body: resp.body,
         timing_ms: resp.timing_ms,
@@ -348,7 +381,7 @@ const repeaterGetHistory: McpTool = {
     },
   },
   handler: async (args) => {
-    const limit = (args.limit as number | undefined) ?? 50;
+    const limit = assertPositiveInt(args.limit, "limit", 50);
     const entries = Array.from(repeaterHistory.values())
       .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
       .slice(0, limit);

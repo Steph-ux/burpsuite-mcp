@@ -160,7 +160,8 @@ export const SESSION_TOOLS = [
   {
     name: "session_info",
     description:
-      "Inspect current in-memory session statistics (local proxy history, Repeater entries, scope rules, match/replace rules, passive issues, and REST/bridge connectivity).",
+      "Inspect current session statistics for both the in-memory local MCP store (Community/Repeater) " +
+      "and, when Burp REST/bridge (:1337) is reachable, live Burp Suite counts.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -173,10 +174,66 @@ export const SESSION_TOOLS = [
         Promise.resolve(getLocalStoreStats()),
       ]);
       const repeaterCount = exportRepeaterHistory().length;
+      const localStore = {
+        ...localStats,
+        repeater_history_count: repeaterCount,
+      };
+
+      let liveBurp: Record<string, unknown> | undefined;
+      if (restReachable) {
+        const [histRes, scopeRes, mrRes, verRes] = await Promise.all([
+          client.get<{ messages?: unknown[] }>("/v0.1/proxy/history").catch(() => null),
+          client
+            .get<{
+              include?: unknown[];
+              exclude?: unknown[];
+              included_count?: number;
+              excluded_count?: number;
+            }>("/v0.1/target/scope")
+            .catch(() => null),
+          client.get<{ rules?: unknown[] }>("/v0.1/proxy/match_replace_rules").catch(() => null),
+          client.get<Record<string, unknown>>("/v0.1/burp/version").catch(() => null),
+        ]);
+        const detectedEdition = typeof verRes?.edition === "string" ? verRes.edition : null;
+        const detectedPro =
+          typeof verRes?.pro === "boolean"
+            ? verRes.pro
+            : detectedEdition !== null
+            ? detectedEdition.toLowerCase().includes("professional")
+            : null;
+        liveBurp = {
+          edition: detectedEdition,
+          version: typeof verRes?.version === "string" ? verRes.version : null,
+          bridge: typeof verRes?.bridge === "boolean" ? verRes.bridge : null,
+          bridge_type: typeof verRes?.bridge_type === "string" ? verRes.bridge_type : null,
+          pro: detectedPro,
+          proxy_history_count: Array.isArray(histRes?.messages) ? histRes.messages.length : null,
+          scope_included_count:
+            scopeRes?.included_count ??
+            (Array.isArray(scopeRes?.include) ? scopeRes.include.length : null),
+          scope_excluded_count:
+            scopeRes?.excluded_count ??
+            (Array.isArray(scopeRes?.exclude) ? scopeRes.exclude.length : null),
+          match_replace_rules_count: Array.isArray(mrRes?.rules) ? mrRes.rules.length : null,
+        };
+      }
+
+      const apiPort = new URL(client.apiBaseUrl).port || "1337";
+      const hint = !restReachable
+        ? client.edition === "pro"
+          ? `BURP_EDITION=pro is configured, but the Burp REST/bridge endpoint (${client.apiBaseUrl}) is not reachable. Start BurpSuite Pro with burp-extension/burpsuite-mcp-bridge.jar loaded on :${apiPort}.`
+          : `Burp REST/bridge (${client.apiBaseUrl}) is not reachable; falling back to local store. If you run BurpSuite Pro, ensure burp-extension/burpsuite-mcp-bridge.jar (or native REST API) is running on :1337, or set BURP_EDITION=pro to disable silent Community fallback.`
+        : undefined;
+
       return {
         rest_api_reachable: restReachable,
         edition: client.edition,
         proxy_url: client.proxyBaseUrl,
+        stats_scope: restReachable ? "local_store_and_live_burp" : "local_store",
+        ...(hint ? { hint } : {}),
+        local_store: localStore,
+        ...(liveBurp ? { live_burp: liveBurp } : {}),
+        // Top-level local store counters kept for Community/legacy callers; check live_burp for Burp Pro state.
         ...localStats,
         repeater_history_count: repeaterCount,
       };

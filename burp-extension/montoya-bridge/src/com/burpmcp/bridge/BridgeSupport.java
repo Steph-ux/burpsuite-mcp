@@ -83,7 +83,7 @@ public final class BridgeSupport {
     }
 
     public static Map<String, Object> readJsonBody(HttpExchange exchange) throws IOException {
-        return JsonCodec.parseObject(readBodyString(exchange));
+        return JsonCodec.parseStrictObject(readBodyString(exchange));
     }
 
     public static void sendJson(HttpExchange exchange, int status, Object data) throws IOException {
@@ -230,6 +230,10 @@ public final class BridgeSupport {
     }
 
     public static Map<String, Object> serializeIssue(AuditIssue issue) {
+        return serializeIssue(issue, true);
+    }
+
+    public static Map<String, Object> serializeIssue(AuditIssue issue, boolean includeDetails) {
         Map<String, Object> out = new LinkedHashMap<>();
         AuditIssueDefinition def = issue.definition();
         HttpService svc = issue.httpService();
@@ -256,9 +260,11 @@ public final class BridgeSupport {
         out.put("host", svc != null ? svc.host() : origin);
         out.put("base_url", baseUrl);
         out.put("path", path);
-        out.put("detail", issue.detail() != null ? issue.detail() : "");
-        out.put("description", issue.detail() != null ? issue.detail() : (def != null && def.background() != null ? def.background() : ""));
-        out.put("remediation", issue.remediation() != null ? issue.remediation() : (def != null && def.remediation() != null ? def.remediation() : ""));
+        if (includeDetails) {
+            out.put("detail", issue.detail() != null ? issue.detail() : "");
+            out.put("description", issue.detail() != null ? issue.detail() : (def != null && def.background() != null ? def.background() : ""));
+            out.put("remediation", issue.remediation() != null ? issue.remediation() : (def != null && def.remediation() != null ? def.remediation() : ""));
+        }
         if (def != null) {
             out.put("type_index", def.typeIndex());
         }
@@ -269,24 +275,67 @@ public final class BridgeSupport {
     }
 
     public static HttpService resolveService(Map<String, Object> body, HttpRequest fallbackReq) {
-        String host = asString(body.get("host"));
-        Integer port = asInt(body.get("port"));
-        String proto = asString(body.get("protocol"));
-        Boolean useHttps = asBool(body.get("use_https"));
-        String urlStr = asString(body.get("url"));
+        String host = optionalString(body.get("host"), "host");
+        Integer port = optionalInt(body.get("port"), "port");
+        String proto = optionalString(body.get("protocol"), "protocol");
+        Boolean useHttps = optionalBool(body.get("use_https"), "use_https");
+        String urlStr = optionalString(body.get("url"), "url");
 
-        if ((host == null || host.isEmpty()) && urlStr != null && !urlStr.isEmpty()) {
-            URI u = URI.create(urlStr);
+        if (port != null && (port < 1 || port > 65535)) {
+            throw new IllegalArgumentException("port must be between 1 and 65535 (got " + port + ")");
+        }
+        if (proto != null && !proto.isBlank()
+            && !"http".equalsIgnoreCase(proto) && !"https".equalsIgnoreCase(proto)) {
+            throw new IllegalArgumentException("protocol must be 'http' or 'https'");
+        }
+
+        if ((host == null || host.isBlank()) && urlStr != null && !urlStr.isBlank()) {
+            URI u = URI.create(urlStr.trim());
+            String scheme = u.getScheme();
+            if (scheme == null || (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))) {
+                throw new IllegalArgumentException("url must use http:// or https://");
+            }
             host = u.getHost();
-            if (proto == null) proto = u.getScheme();
+            if (proto == null) proto = scheme;
             if (port == null && u.getPort() > 0) port = u.getPort();
         }
-        if ((host == null || host.isEmpty()) && fallbackReq != null && fallbackReq.httpService() != null) {
+        if ((host == null || host.isBlank()) && fallbackReq != null && fallbackReq.httpService() != null) {
             return fallbackReq.httpService();
+        }
+        if (host == null || host.isBlank()) {
+            throw new IllegalArgumentException("host or valid url is required");
+        }
+        host = host.trim();
+        for (int i = 0; i < host.length(); i++) {
+            char c = host.charAt(i);
+            if (Character.isWhitespace(c) || c == '/' || c == '?' || c == '#') {
+                throw new IllegalArgumentException("Invalid host: " + host);
+            }
         }
         boolean secure = useHttps != null ? useHttps : !"http".equalsIgnoreCase(proto);
         int resolvedPort = port != null ? port : (secure ? 443 : 80);
+        if (resolvedPort < 1 || resolvedPort > 65535) {
+            throw new IllegalArgumentException("port must be between 1 and 65535");
+        }
         return HttpService.httpService(host, resolvedPort, secure);
+    }
+
+    /** Reject UI transfer requests that supply no target request, template, URL, or path. */
+    public static void requireRequestContent(Map<String, Object> body) {
+        boolean hasNested = body.get("request") instanceof Map<?, ?>
+            || (body.get("request") instanceof String s && !s.isBlank());
+        String raw = optionalString(body.get("raw"), "raw");
+        String tmpl = optionalString(body.get("request_template"), "request_template");
+        String url = optionalString(body.get("url"), "url");
+        String path = optionalString(body.get("path"), "path");
+        if (!hasNested
+            && (raw == null || raw.isBlank())
+            && (tmpl == null || tmpl.isBlank())
+            && (url == null || url.isBlank())
+            && (path == null || path.isBlank())) {
+            throw new IllegalArgumentException(
+                "Missing request content: provide 'request_template', 'request', 'raw', 'url', or 'path'");
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -367,6 +416,65 @@ public final class BridgeSupport {
 
     public static String asString(Object o) {
         return o == null ? null : String.valueOf(o);
+    }
+
+    /** Strictly extract an optional string value; reject numbers, booleans, arrays, and objects. */
+    public static String optionalString(Object o, String field) {
+        if (o == null) return null;
+        if (o instanceof CharSequence cs) return cs.toString();
+        throw new IllegalArgumentException(field + " must be a string");
+    }
+
+    /** Strictly extract an optional integer value; reject non-integral numbers, non-numeric strings, and booleans. */
+    public static Integer optionalInt(Object o, String field) {
+        if (o == null) return null;
+        if (o instanceof Number n) {
+            double d = n.doubleValue();
+            if (!Double.isFinite(d) || d != Math.rint(d)
+                || d < Integer.MIN_VALUE || d > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException(field + " must be an integer");
+            }
+            return n.intValue();
+        }
+        if (o instanceof String s) {
+            String trimmed = s.trim();
+            if (trimmed.isEmpty()) {
+                throw new IllegalArgumentException(field + " must be an integer");
+            }
+            try {
+                return Integer.parseInt(trimmed);
+            } catch (NumberFormatException nfe) {
+                throw new IllegalArgumentException(field + " must be an integer (got '" + s + "')");
+            }
+        }
+        throw new IllegalArgumentException(field + " must be an integer");
+    }
+
+    /** Strictly extract an optional boolean value; reject strings like "yes" or numbers. */
+    public static Boolean optionalBool(Object o, String field) {
+        if (o == null) return null;
+        if (o instanceof Boolean b) return b;
+        throw new IllegalArgumentException(field + " must be a boolean (true/false)");
+    }
+
+    /** Parse an optional query integer parameter and enforce `>= minValue` when present. */
+    private static Integer parseIntParam(Map<String, String> query, String key, int minValue) {
+        if (query == null || !query.containsKey(key)) return null;
+        Integer val = optionalInt(query.get(key), key);
+        if (val == null || val < minValue) {
+            throw new IllegalArgumentException(key + " must be an integer >= " + minValue);
+        }
+        return val;
+    }
+
+    /** Parse an optional query integer parameter and enforce >= 1 when present. */
+    public static Integer parsePositiveIntParam(Map<String, String> query, String key) {
+        return parseIntParam(query, key, 1);
+    }
+
+    /** Parse an optional query integer parameter and enforce >= 0 when present. */
+    public static Integer parseNonNegativeIntParam(Map<String, String> query, String key) {
+        return parseIntParam(query, key, 0);
     }
 
     public static Integer asInt(Object o) {

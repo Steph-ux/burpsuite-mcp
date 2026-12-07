@@ -6,6 +6,12 @@
 
 import { BurpClient } from "../utils/burp-client.js";
 import { getLocalHistoryItem } from "../utils/local-store.js";
+import {
+  assertPositiveInt,
+  assertValidHost,
+  assertValidHttpUrl,
+  assertValidPort,
+} from "../utils/validation.js";
 
 interface McpTool {
   name: string;
@@ -71,11 +77,10 @@ const collaboratorGeneratePayload: McpTool = {
     required: [],
   },
   async handler(args, burpClient) {
-    if (args.custom_data !== undefined && args.custom_data !== "") {
-      const tag = String(args.custom_data);
-      if (!/^[A-Za-z0-9]{1,16}$/.test(tag)) {
+    if (args.custom_data !== undefined) {
+      if (typeof args.custom_data !== "string" || !/^[A-Za-z0-9]{1,16}$/.test(args.custom_data)) {
         throw new Error(
-          `Invalid custom_data ("${tag}"): Montoya Collaborator requires strictly 1-16 ASCII alphanumeric characters [A-Za-z0-9] (no hyphens or symbols).`
+          `Invalid custom_data ("${String(args.custom_data)}"): Montoya Collaborator requires strictly 1-16 ASCII alphanumeric characters [A-Za-z0-9] (no hyphens or symbols).`
         );
       }
     }
@@ -130,11 +135,47 @@ const collaboratorPollInteractions: McpTool = {
   },
 };
 
+/** Validate optional target routing fields and ensure request content is provided for UI handoffs. */
+function validateUiTransferArgs(
+  args: Record<string, unknown>,
+  allowPathOnly = false
+): void {
+  if (args.host !== undefined) {
+    assertValidHost(args.host, "host");
+  }
+  if (args.port !== undefined) {
+    assertValidPort(args.port, "port");
+  }
+  if (args.url !== undefined) {
+    assertValidHttpUrl(args.url, "url");
+  }
+  if (
+    args.protocol !== undefined &&
+    args.protocol !== "http" &&
+    args.protocol !== "https"
+  ) {
+    throw new Error(
+      `Invalid protocol (${String(args.protocol)}): must be "http" or "https".`
+    );
+  }
+  const hasContent =
+    args.proxy_history_id !== undefined ||
+    (typeof args.request_template === "string" && args.request_template.trim().length > 0) ||
+    (typeof args.request === "string" && args.request.trim().length > 0) ||
+    (typeof args.url === "string" && args.url.trim().length > 0) ||
+    (allowPathOnly && typeof args.path === "string" && args.path.trim().length > 0);
+  if (!hasContent) {
+    throw new Error(
+      "Missing request content: provide proxy_history_id, request_template, request, or url."
+    );
+  }
+}
+
 const burpSendToIntruder: McpTool = {
   name: "burp_send_to_intruder",
   description:
-    "Send a request to the Burp Intruder UI tab. Supports lookup by proxy_history_id or a raw " +
-    "request_template with §marker§ payload insertion positions.",
+    "Load a request template into a Burp Intruder UI tab (no network traffic is transmitted and target reachability is not verified). " +
+    "Supports lookup by proxy_history_id or a raw request_template with §marker§ payload insertion positions.",
   inputSchema: {
     type: "object",
     properties: {
@@ -143,7 +184,7 @@ const burpSendToIntruder: McpTool = {
         description: "Optional proxy history item ID to send to Intruder.",
       },
       host: { type: "string", description: "Target hostname (required if proxy_history_id omitted and url omitted)." },
-      port: { type: "number", description: "Target port (default 443 for https, 80 for http)." },
+      port: { type: "number", description: "Target port (1-65535; defaults to 443 for https, 80 for http)." },
       protocol: { type: "string", enum: ["http", "https"], description: "Target protocol." },
       url: { type: "string", description: "Target URL (alternative to host/port/protocol)." },
       request_template: {
@@ -155,6 +196,7 @@ const burpSendToIntruder: McpTool = {
     required: [],
   },
   async handler(args, burpClient) {
+    validateUiTransferArgs(args);
     return withProBridge(
       burpClient,
       "burp_send_to_intruder",
@@ -169,12 +211,12 @@ const burpSendToIntruder: McpTool = {
           tab_name: args.tab_name ?? "MCP",
         };
         if (args.proxy_history_id !== undefined && !args.request_template) {
-          const id = Number(args.proxy_history_id);
+          const id = assertPositiveInt(args.proxy_history_id, "proxy_history_id");
           const item = (await burpClient.get<Record<string, unknown>>(
             `/v0.1/proxy/history/${id}`
           ).catch(() => getLocalHistoryItem(id))) as Record<string, unknown> | undefined;
           if (!item) {
-            return { sent: false, error: `Proxy history item ${id} not found` };
+            return { queued_to_ui: false, network_sent: false, error: `Proxy history item ${id} not found` };
           }
           payload = {
             host: item.host,
@@ -196,14 +238,14 @@ const burpSendToIntruder: McpTool = {
 const burpSendToOrganizer: McpTool = {
   name: "burp_send_to_organizer",
   description:
-    "Send a captured proxy item or custom request/response pair to Burp Suite Organizer (Montoya bridge).",
+    "Load a captured proxy item or custom request/response pair into Burp Suite Organizer UI (Montoya bridge; no network traffic is transmitted).",
   inputSchema: {
     type: "object",
     properties: {
       proxy_history_id: { type: "number", description: "Proxy history item ID to send to Organizer." },
       url: { type: "string", description: "Target URL when sending a custom request." },
       host: { type: "string", description: "Target host." },
-      port: { type: "number", description: "Target port." },
+      port: { type: "number", description: "Target port (1-65535)." },
       protocol: { type: "string", enum: ["http", "https"] },
       request: { type: "string", description: "Raw HTTP request string." },
       response: { type: "string", description: "Optional raw HTTP response string." },
@@ -211,6 +253,10 @@ const burpSendToOrganizer: McpTool = {
     required: [],
   },
   async handler(args, burpClient) {
+    validateUiTransferArgs(args, true);
+    if (args.proxy_history_id !== undefined) {
+      assertPositiveInt(args.proxy_history_id, "proxy_history_id");
+    }
     return withProBridge(
       burpClient,
       "burp_send_to_organizer",
@@ -235,6 +281,7 @@ const organizerListItems: McpTool = {
     required: [],
   },
   async handler(args, burpClient) {
+    const limit = args.limit !== undefined ? assertPositiveInt(args.limit, "limit") : undefined;
     return withProBridge(
       burpClient,
       "organizer_list_items",
@@ -242,7 +289,7 @@ const organizerListItems: McpTool = {
       async () => ({
         mode: "burp-montoya-bridge",
         ...(await burpClient.get<Record<string, unknown>>("/v0.1/organizer", {
-          params: args.limit !== undefined ? { limit: Number(args.limit) } : undefined,
+          params: limit !== undefined ? { limit } : undefined,
         })),
       })
     );
@@ -267,6 +314,7 @@ const proxyGetWebsockets: McpTool = {
     required: [],
   },
   async handler(args, burpClient) {
+    const limit = args.limit !== undefined ? assertPositiveInt(args.limit, "limit") : undefined;
     return withProBridge(
       burpClient,
       "proxy_get_websockets",
@@ -275,7 +323,7 @@ const proxyGetWebsockets: McpTool = {
         mode: "burp-montoya-bridge",
         ...(await burpClient.get<Record<string, unknown>>("/v0.1/proxy/websockets", {
           params: {
-            ...(args.limit !== undefined ? { limit: Number(args.limit) } : {}),
+            ...(limit !== undefined ? { limit } : {}),
             ...(args.filter ? { filter: String(args.filter) } : {}),
             ...(args.direction ? { direction: String(args.direction) } : {}),
           },
@@ -313,18 +361,61 @@ const scannerImportBcheck: McpTool = {
   },
 };
 
+const VALID_BAMBDA_FUNCTIONS = [
+  "VIEW_FILTER",
+  "CUSTOM_ACTION",
+  "CUSTOM_COLUMN",
+  "MATCH_AND_REPLACE",
+] as const;
+
 const burpImportBambda: McpTool = {
   name: "burp_import_bambda",
   description:
-    "Import a Bambda filter/custom-action script directly into Burp Suite via the Montoya bridge.",
+    "Import a Bambda script directly into Burp Suite via the Montoya bridge. " +
+    "Accepts either raw Java Bambda source (auto-wrapped in Burp's YAML .bambda manifest using name/function/location) " +
+    "or a complete .bambda YAML manifest containing id, name, function, location, and source.",
   inputSchema: {
     type: "object",
     properties: {
-      script: { type: "string", description: "Full Bambda source script." },
+      script: {
+        type: "string",
+        description: "Java Bambda body source (or complete .bambda YAML manifest).",
+      },
+      name: {
+        type: "string",
+        description: "Display name for the Bambda in Burp Library (default: 'MCP Bambda').",
+      },
+      function: {
+        type: "string",
+        description:
+          "Bambda function type (default: 'VIEW_FILTER', e.g. VIEW_FILTER, CUSTOM_ACTION, CUSTOM_COLUMN, MATCH_AND_REPLACE).",
+      },
+      location: {
+        type: "string",
+        description:
+          "Target Burp UI location (default: 'PROXY_HTTP_HISTORY', e.g. PROXY_HTTP_HISTORY, REPEATER, LOGGER, SITEMAP).",
+      },
+      id: {
+        type: "string",
+        description: "Optional UUID for updating/replacing an existing Bambda.",
+      },
     },
     required: ["script"],
   },
   async handler(args, burpClient) {
+    if (typeof args.script !== "string" || !args.script.trim()) {
+      throw new Error("Invalid script: must be a non-empty string.");
+    }
+    if (
+      args.function !== undefined &&
+      (typeof args.function !== "string" ||
+        (!VALID_BAMBDA_FUNCTIONS.includes(
+          args.function as (typeof VALID_BAMBDA_FUNCTIONS)[number]
+        ) &&
+          !/^[A-Z0-9_]+$/.test(args.function)))
+    ) {
+      throw new Error(`Invalid Bambda function ("${String(args.function)}").`);
+    }
     return withProBridge(
       burpClient,
       "burp_import_bambda",
@@ -333,6 +424,10 @@ const burpImportBambda: McpTool = {
         mode: "burp-montoya-bridge",
         ...(await burpClient.post<Record<string, unknown>>("/v0.1/bambda", {
           script: args.script,
+          ...(args.name !== undefined ? { name: String(args.name) } : {}),
+          ...(args.function !== undefined ? { function: String(args.function) } : {}),
+          ...(args.location !== undefined ? { location: String(args.location) } : {}),
+          ...(args.id !== undefined ? { id: String(args.id) } : {}),
         })),
       })
     );

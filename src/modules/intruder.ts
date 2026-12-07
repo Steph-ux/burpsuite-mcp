@@ -10,6 +10,12 @@ import https from "node:https";
 import { randomUUID } from "node:crypto";
 import { BurpClient, getBurpClient } from "../utils/burp-client.js";
 import { logger } from "../utils/logger.js";
+import {
+  assertPositiveInt,
+  assertValidHost,
+  assertValidPort,
+  detectBurpProxyError,
+} from "../utils/validation.js";
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -25,6 +31,8 @@ export interface IntruderResult {
   response_time_ms: number;
   response_headers: Record<string, string>;
   response_body: string;       // first 5000 chars
+  via_proxy?: boolean;
+  proxy_error?: boolean;
   error?: string;
 }
 
@@ -422,16 +430,38 @@ async function runAttack(
         );
       }
 
-      result = {
-        index: idx,
-        payloads: combo.payloads,
-        position_index: combo.positionIndex,
-        status_code: raw.statusCode,
-        response_length: raw.body.length,
-        response_time_ms: raw.responseTimeMs,
-        response_headers: raw.headers,
-        response_body: raw.body.slice(0, 5000),
-      };
+      const proxyError = detectBurpProxyError(
+        raw.statusCode,
+        raw.headers,
+        raw.body
+      );
+      if (proxyError) {
+        result = {
+          index: idx,
+          payloads: combo.payloads,
+          position_index: combo.positionIndex,
+          status_code: 0,
+          response_length: raw.body.length,
+          response_time_ms: raw.responseTimeMs,
+          response_headers: raw.headers,
+          response_body: raw.body.slice(0, 5000),
+          via_proxy: true,
+          proxy_error: true,
+          error: proxyError,
+        };
+      } else {
+        result = {
+          index: idx,
+          payloads: combo.payloads,
+          position_index: combo.positionIndex,
+          status_code: raw.statusCode,
+          response_length: raw.body.length,
+          response_time_ms: raw.responseTimeMs,
+          response_headers: raw.headers,
+          response_body: raw.body.slice(0, 5000),
+          via_proxy: true,
+        };
+      }
     } catch (err) {
       result = {
         index: idx,
@@ -518,17 +548,26 @@ export const INTRUDER_TOOLS = [
       burpClient?: BurpClient
     ) => {
       const client = burpClient ?? getBurpClient();
-      const maxConcurrent = params.max_concurrent ?? 10;
-      if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1) {
+      const validAttackTypes: AttackType[] = ["sniper", "battering_ram", "pitchfork", "cluster_bomb"];
+      if (!validAttackTypes.includes(params.attack_type)) {
         throw new Error(
-          `Invalid max_concurrent (${String(params.max_concurrent)}): must be a positive integer >= 1.`
+          `Invalid attack_type (${String(params.attack_type)}): must be one of ${validAttackTypes.join(", ")}.`
         );
       }
+      const host = assertValidHost(params.host, "host");
+      const port = assertValidPort(params.port, "port");
+      if (typeof params.use_https !== "boolean") {
+        throw new Error(`Invalid use_https (${String(params.use_https)}): must be a boolean.`);
+      }
+      const maxConcurrent = assertPositiveInt(params.max_concurrent, "max_concurrent", 10);
       const timeoutMs = params.request_timeout_ms ?? 10_000;
-      if (!Number.isFinite(timeoutMs) || timeoutMs < 1) {
+      if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 1) {
         throw new Error(
           `Invalid request_timeout_ms (${String(params.request_timeout_ms)}): must be a positive number.`
         );
+      }
+      if (typeof params.request_template !== "string") {
+        throw new Error("Invalid request_template: must be a string.");
       }
       const { baselines } = parseMarkedTemplate(params.request_template);
       if (baselines.length === 0) {
@@ -536,20 +575,41 @@ export const INTRUDER_TOOLS = [
           "Invalid request_template: no §marker§ insertion points found."
         );
       }
+      if (!Array.isArray(params.payload_sets) || params.payload_sets.length === 0) {
+        throw new Error("Invalid payload_sets: must be a non-empty array of payload lists.");
+      }
+      for (let i = 0; i < params.payload_sets.length; i++) {
+        const set = params.payload_sets[i];
+        if (!Array.isArray(set) || set.length === 0) {
+          throw new Error(
+            `Invalid payload_sets[${i}]: each payload list must be a non-empty array.`
+          );
+        }
+      }
+      const previewCombos = generatePayloadCombinations(
+        params.attack_type,
+        params.payload_sets,
+        baselines
+      );
+      if (previewCombos.length === 0) {
+        throw new Error(
+          "Invalid payload_sets: attack generated 0 request combinations."
+        );
+      }
 
       const attack_id = randomUUID();
       const record: AttackRecord = {
         attack_id,
         attack_type: params.attack_type,
-        host: params.host,
-        port: params.port,
+        host,
+        port,
         use_https: params.use_https,
         request_template: params.request_template,
         payload_sets: params.payload_sets,
         max_concurrent: maxConcurrent,
         request_timeout_ms: timeoutMs,
         status: "pending",
-        total_requests: 0,
+        total_requests: previewCombos.length,
         completed_requests: 0,
         results: [],
         created_at: new Date().toISOString(),
@@ -568,6 +628,7 @@ export const INTRUDER_TOOLS = [
       return {
         attack_id,
         attack_type: params.attack_type,
+        total_requests: previewCombos.length,
         message: `Attack started. Use intruder_get_attack_status to monitor progress.`,
       };
     },
@@ -588,12 +649,18 @@ export const INTRUDER_TOOLS = [
       if (!attack) {
         throw new Error(`Attack not found: ${params.attack_id}`);
       }
+      const failed_requests = attack.results.filter(
+        (r) => Boolean(r.error) || r.status_code === 0
+      ).length;
+      const successful_requests = attack.results.length - failed_requests;
       return {
         attack_id: attack.attack_id,
         attack_type: attack.attack_type,
         status: attack.status,
         total_requests: attack.total_requests,
         completed_requests: attack.completed_requests,
+        successful_requests,
+        failed_requests,
         results_count: attack.results.length,
         created_at: attack.created_at,
         started_at: attack.started_at,

@@ -1,5 +1,7 @@
 # BurpSuite MCP
 
+[![M8ven Verified](https://m8ven.ai/badge/mcp/steph-ux-burpsuite-mcp-avnhsz?variant=verified&v=983ec50aed80526f6b22bae9262edf20)](https://m8ven.ai/mcp/steph-ux-burpsuite-mcp-avnhsz?s=readme)
+
 A **Model Context Protocol (MCP)** server written in TypeScript that exposes **78 tools** across 12 modules to connect MCP-compatible AI clients (Antigravity, OpenCode, Claude Desktop) with **BurpSuite Community Edition** and **BurpSuite Professional** over `stdio` or **Streamable HTTP**.
 
 ---
@@ -236,28 +238,28 @@ A template is provided in [`claude_desktop_config.json`](./claude_desktop_config
 
 | Tool | Description |
 |---|---|
-| `get_proxy_history` | Retrieve Proxy HTTP history with optional `limit`, URL substring `filter`, and `include_body` flag |
+| `get_proxy_history` | Retrieve paginated Proxy HTTP history (`limit`, `offset`, `filter`, `include_body`) returning `total_available`, `returned`, and `items` |
 | `get_proxy_history_item` | Retrieve a single Proxy history item by numeric `id` with full request and response |
 | `set_proxy_intercept` | Enable or disable Burp Proxy request/response interception (`enabled`) |
 | `get_intercepted_requests` | List requests currently waiting in the Proxy intercept queue |
 | `forward_intercepted_request` | Forward an intercepted item by `id`, optionally replacing raw text with `modified_request` |
 | `drop_intercepted_request` | Drop an intercepted item by `id` |
 | `add_proxy_match_replace_rule` | Create a match-and-replace rule (`match_condition`, `match_type`, `replace_string`, `enabled`, `is_regex`, `comment`) |
-| `list_proxy_match_replace_rules` | List configured Proxy match-and-replace rules |
+| `list_proxy_match_replace_rules` | List configured Proxy match-and-replace rules with canonical MCP keys (`match_type`, `match_condition`, `replace_string`, `is_regex`) and REST aliases |
 | `delete_proxy_match_replace_rule` | Delete a Proxy match-and-replace rule by `id` |
 
 ### Scanner (9)
 
 | Tool | Description |
 |---|---|
-| `start_scan` | Launch an active scan on `urls` (Burp Pro REST API) with optional `scan_configurations`, `scope_included`, `scope_excluded` |
-| `get_scan_status` | Get scan status and progress by `task_id` |
-| `get_scan_issues` | Retrieve vulnerability issues found by `task_id` |
+| `start_scan` | Launch an active scan on `urls` (or `captured_requests`) with optional `scan_configurations`, `scope_included`, `scope_excluded`, and `apply_scope` (default `false`; keeps Burp project scope unchanged unless enabled) |
+| `get_scan_status` | Get compact scan status and progress (`new_urls_seen`, `sitemap_delta`, `completion_observable`, `crawl_requests_made`, compact `issues` without inline `issue_events`) by `task_id` |
+| `get_scan_issues` | Retrieve paginated vulnerability issues (`limit`, `offset`, `include_descriptions`) found by `task_id` |
 | `stop_scan` | Stop a running scan by `task_id` |
-| `list_scans` | List all active and completed scans |
+| `list_scans` | List active and completed scans as `{ mode, count, items }` (with `scans` alias; `crawl_requests_made` is `0` for `audit` and `null` for `sitemap-delta`) |
 | `start_passive_scan` | Passively analyze a captured `url`, `request`, and `response` pair |
 | `get_all_issues` | Retrieve all findings site-wide (Burp Pro issues or local passive analysis of the live sitemap) |
-| `get_issue_definitions` | Retrieve known issue definitions (Burp Pro catalog or 11 built-in passive rule definitions) |
+| `get_issue_definitions` | Retrieve known issue definitions as `{ mode, count, items }` (Burp Pro catalog or 11 built-in passive rule definitions) |
 | `get_issues_for_host` | Retrieve vulnerability findings filtered by `host` |
 
 ### Repeater (6)
@@ -287,10 +289,10 @@ A template is provided in [`claude_desktop_config.json`](./claude_desktop_config
 | Tool | Description |
 |---|---|
 | `spider_start_crawl` | Start a crawl-only task on `urls` (Burp Pro REST API or local Burp-proxied crawler in Community mode) |
-| `spider_get_crawl_status` | Poll crawl progress and request counters by `task_id` |
+| `spider_get_crawl_status` | Poll crawl status and progress (`new_urls_seen`, `sitemap_delta`, `progress_source`; `crawl_requests_made` is `0` for `audit` and `null` for `sitemap-delta`) by `task_id` |
 | `spider_get_discovered_urls` | Return unique URLs discovered during crawl or present in the sitemap |
 | `spider_stop_crawl` | Stop an active crawl by `task_id` |
-| `spider_list_crawls` | List active and finished crawl tasks |
+| `spider_list_crawls` | List active and finished crawl tasks with `kind`, `progress_source`, and documented `crawl_requests_made` semantics |
 | `spider_get_forms` | Extract POST/PUT/PATCH endpoints and HTML `<form>` tags with detected input/body parameters |
 | `spider_get_endpoints` | Return deduplicated endpoints with HTTP method, status code, MIME type, query parameters, and body parameters |
 
@@ -313,7 +315,7 @@ A template is provided in [`claude_desktop_config.json`](./claude_desktop_config
 
 | Tool | Description |
 |---|---|
-| `extensions_list` | List installed Burp extensions |
+| `extensions_list` | List installed Burp extensions as `{ mode, count, items }` |
 | `extensions_get` | Get details for a specific extension by `extension_id` |
 | `extensions_toggle` | Enable or disable an extension (`extension_id`, `enabled`) |
 | `extensions_get_output` | Retrieve stdout/stderr buffer for an extension by `extension_id` |
@@ -331,7 +333,7 @@ A template is provided in [`claude_desktop_config.json`](./claude_desktop_config
 | Tool | Description |
 |---|---|
 | `decoder_encode` | Encode text using `base64`, `base64url`, `url`, `url_all`, `html`, `hex`, `unicode_escape`, or `gzip_base64` |
-| `decoder_decode` | Decode encoded payloads or JWT tokens (`auto` detection or explicit format) |
+| `decoder_decode` | Decode encoded payloads or JWT tokens (`auto` detection or explicit format) with `output_encoding` (`utf8`, `hex`, `base64`) and `lossy_utf8` warning metadata |
 | `decoder_hash` | Compute cryptographic digests (`md5`, `sha1`, `sha256`, `sha512`) |
 
 ### Comparer (3)
@@ -346,7 +348,7 @@ A template is provided in [`claude_desktop_config.json`](./claude_desktop_config
 
 | Tool | Description |
 |---|---|
-| `report_export` | Generate a structured Markdown or JSON defensive audit report (hosts, endpoints, technologies, findings with remediation) and optionally save to `output_path` |
+| `report_export` | Generate a structured Markdown or JSON audit report and optionally save to `output_path` (inline `report` omits > 3 MiB payloads when `output_path` is set or truncates safely) |
 
 ### Session Persistence (3)
 

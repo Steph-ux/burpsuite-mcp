@@ -131,15 +131,47 @@ public final class ProxyManager implements ProxyRequestHandler, ProxyResponseHan
         return out;
     }
 
+    private static final Set<String> VALID_RULE_TYPES = Set.of(
+        "request_header",
+        "response_header",
+        "request_body",
+        "response_body",
+        "request_first_line"
+    );
+
     public MatchReplaceRule addRule(Map<String, Object> body) {
+        String ruleType = BridgeSupport.optionalString(body.get("rule_type"), "rule_type");
+        if (ruleType == null || !VALID_RULE_TYPES.contains(ruleType)) {
+            throw new IllegalArgumentException(
+                "Invalid or missing 'rule_type': expected one of " + VALID_RULE_TYPES);
+        }
+        String match = BridgeSupport.optionalString(body.get("match"), "match");
+        if (match == null || match.isEmpty()) {
+            throw new IllegalArgumentException("'match' must be a non-empty string");
+        }
+        String replace = Optional.ofNullable(BridgeSupport.optionalString(body.get("replace"), "replace")).orElse("");
+        boolean isSimpleMatch = Optional.ofNullable(
+            BridgeSupport.optionalBool(body.get("is_simple_match"), "is_simple_match")).orElse(true);
+        boolean enabled = Optional.ofNullable(
+            BridgeSupport.optionalBool(body.get("enabled"), "enabled")).orElse(true);
+        String comment = Optional.ofNullable(BridgeSupport.optionalString(body.get("comment"), "comment")).orElse("");
+
+        if (!isSimpleMatch) {
+            try {
+                Pattern.compile(match);
+            } catch (java.util.regex.PatternSyntaxException pse) {
+                throw new IllegalArgumentException("Invalid regex in 'match': " + pse.getDescription());
+            }
+        }
+
         MatchReplaceRule r = new MatchReplaceRule(
             UUID.randomUUID().toString().substring(0, 8),
-            Optional.ofNullable(BridgeSupport.asString(body.get("rule_type"))).orElse("request_header"),
-            Optional.ofNullable(BridgeSupport.asString(body.get("match"))).orElse(""),
-            Optional.ofNullable(BridgeSupport.asString(body.get("replace"))).orElse(""),
-            Optional.ofNullable(BridgeSupport.asBool(body.get("is_simple_match"))).orElse(true),
-            Optional.ofNullable(BridgeSupport.asBool(body.get("enabled"))).orElse(true),
-            Optional.ofNullable(BridgeSupport.asString(body.get("comment"))).orElse("")
+            ruleType,
+            match,
+            replace,
+            isSimpleMatch,
+            enabled,
+            comment
         );
         rules.add(r);
         return r;

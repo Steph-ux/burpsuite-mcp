@@ -106,6 +106,18 @@ public final class JsonCodec {
         return new LinkedHashMap<>();
     }
 
+    @SuppressWarnings("unchecked")
+    public static Map<String, Object> parseStrictObject(String json) {
+        if (json == null || json.isBlank()) {
+            return new LinkedHashMap<>();
+        }
+        Object parsed = parse(json);
+        if (parsed instanceof Map<?, ?> map) {
+            return (Map<String, Object>) map;
+        }
+        throw new IllegalArgumentException("Request body must be a JSON object");
+    }
+
     private static final class Parser {
         private final String s;
         private int pos;
@@ -118,6 +130,9 @@ public final class JsonCodec {
             skipWs();
             Object v = parseValue();
             skipWs();
+            if (pos < s.length()) {
+                throw new IllegalArgumentException("Unexpected trailing JSON content at position " + pos);
+            }
             return v;
         }
 

@@ -391,6 +391,11 @@ describe("MCP server end-to-end (stdio & Streamable HTTP)", () => {
           res.end(JSON.stringify([{ type_index: 101, name: "SQL injection" }]));
           return;
         }
+        if (url.pathname === "/v0.1/extensions" && req.method === "GET") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify([{ id: "ext-1", name: "Montoya MCP Bridge", enabled: true }]));
+          return;
+        }
         if (url.pathname === "/v0.1/target/sitemap") {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify([{ host: "pro.local", path: "/", protocol: "https", port: 443, responseCode: 200 }]));
@@ -413,13 +418,13 @@ describe("MCP server end-to-end (stdio & Streamable HTTP)", () => {
         }
         if (url.pathname === "/v0.1/intruder" && req.method === "POST") {
           res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ sent: true, tab: body.tab_name, has_markers: String(body.request_template ?? "").includes("§") }));
+          res.end(JSON.stringify({ queued_to_ui: true, loaded_in_ui: true, network_sent: false, tab: body.tab_name, has_markers: String(body.request_template ?? "").includes("§") }));
           return;
         }
         if (url.pathname === "/v0.1/organizer") {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(req.method === "POST"
-            ? JSON.stringify({ sent: true, host: body.host ?? "pro.local" })
+            ? JSON.stringify({ queued_to_ui: true, loaded_in_ui: true, network_sent: false, host: body.host ?? "pro.local" })
             : JSON.stringify({ count: 1, items: [{ id: 7, status: "IN_PROGRESS", url: "https://pro.local/admin" }] }));
           return;
         }
@@ -451,11 +456,15 @@ describe("MCP server end-to-end (stdio & Streamable HTTP)", () => {
             scan_status: "unknown",
             status: "unknown",
             urls: ["https://pro.local/"],
-            crawl_requests_made: 3,
+            crawl_requests_made: null,
+            native_crawl_requests_made: 0,
+            new_urls_seen: 3,
             sitemap_delta: 3,
             urls_discovered: 3,
+            target_sitemap_urls: 5,
+            progress_source: "sitemap-delta",
             completion_observable: false,
-            status_message: "Crawl completion unknown (Montoya Crawl API provides no completion signal; target sitemap delta=3)",
+            status_message: "Crawl completion unknown (Montoya Crawl API provides no completion signal or reliable request count; new_urls_seen=3, sitemap_delta=3)",
           }]));
           return;
         }
@@ -466,8 +475,9 @@ describe("MCP server end-to-end (stdio & Streamable HTTP)", () => {
             task_id: "7",
             scan_status: "unknown",
             status: "unknown",
-            crawl_requests_made: 3,
+            crawl_requests_made: null,
             native_crawl_requests_made: 0,
+            new_urls_seen: 3,
             sitemap_delta: 3,
             crawl_requests_queued: 0,
             urls_discovered: 3,
@@ -477,6 +487,48 @@ describe("MCP server end-to-end (stdio & Streamable HTTP)", () => {
             status_message: "Crawl completion unknown",
             warnings: ["Crawl.requestCount returned 0"],
           }));
+          return;
+        }
+        if (url.pathname === "/v0.1/scan/8" && req.method === "GET") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            id: "8",
+            task_id: "8",
+            scan_status: "unknown",
+            status: "unknown",
+            crawl_requests_made: null,
+            native_crawl_requests_made: 0,
+            new_urls_seen: 0,
+            sitemap_delta: 0,
+            crawl_requests_queued: 0,
+            urls_discovered: 0,
+            target_sitemap_urls: 5,
+            progress_source: "sitemap-delta",
+            completion_observable: false,
+            status_message: "Crawl completion unknown (Montoya Crawl API provides no completion signal or reliable request count; new_urls_seen=0, sitemap_delta=0)",
+          }));
+          return;
+        }
+        if (url.pathname === "/v0.1/scan/9" && req.method === "GET") {
+          const bigDetail = "X".repeat(75000);
+          const bigIssues = Array.from({ length: 80 }, (_, idx) => ({
+            id: idx + 1,
+            name: `Huge Issue ${idx + 1}`,
+            severity: "medium",
+            origin: "http://example.local",
+            detail: bigDetail,
+          }));
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              id: "9",
+              task_id: "9",
+              scan_status: "succeeded",
+              status: "succeeded",
+              issues: bigIssues,
+              issue_events: bigIssues,
+            })
+          );
           return;
         }
         res.writeHead(404, { "Content-Type": "application/json" });
@@ -494,7 +546,15 @@ describe("MCP server end-to-end (stdio & Streamable HTTP)", () => {
     });
 
     const defs = parseTool(await mcp.rpc("tools/call", { name: "get_issue_definitions", arguments: {} }));
-    assert.equal(defs[0].name, "SQL injection");
+    assert.equal(defs.count, 1);
+    assert.equal(defs.items[0].name, "SQL injection");
+
+    const extList = parseTool(await mcp.rpc("tools/call", { name: "extensions_list", arguments: {} }));
+    assert.ok(typeof extList.count === "number" && Array.isArray(extList.items));
+
+    const scanList = parseTool(await mcp.rpc("tools/call", { name: "list_scans", arguments: {} }));
+    assert.equal(scanList.count, 1);
+    assert.ok(Array.isArray(scanList.items));
 
     const allIssues = parseTool(await mcp.rpc("tools/call", { name: "get_all_issues", arguments: {} }));
     assert.equal(allIssues.count, 1);
@@ -537,7 +597,9 @@ describe("MCP server end-to-end (stdio & Streamable HTTP)", () => {
         },
       })
     );
-    assert.equal(intr.sent, true);
+    assert.equal(intr.queued_to_ui, true);
+    assert.equal(intr.loaded_in_ui, true);
+    assert.equal(intr.network_sent, false);
     assert.equal(intr.has_markers, true);
 
     const orgSend = parseTool(
@@ -546,7 +608,8 @@ describe("MCP server end-to-end (stdio & Streamable HTTP)", () => {
         arguments: { host: "pro.local", port: 443, protocol: "https", request: "GET /admin HTTP/1.1\r\nHost: pro.local\r\n\r\n" },
       })
     );
-    assert.equal(orgSend.sent, true);
+    assert.equal(orgSend.queued_to_ui, true);
+    assert.equal(orgSend.network_sent, false);
 
     const orgList = parseTool(await mcp.rpc("tools/call", { name: "organizer_list_items", arguments: {} }));
     assert.equal(orgList.count, 1);
@@ -585,8 +648,12 @@ describe("MCP server end-to-end (stdio & Streamable HTTP)", () => {
       })
     );
     assert.equal(crawlSt.status, "unknown");
-    assert.equal(crawlSt.crawl_requests_made, 3);
+    assert.equal(crawlSt.crawl_requests_made, null);
+    assert.equal(crawlSt.native_crawl_requests_made, 0);
+    assert.equal(crawlSt.new_urls_seen, 3);
+    assert.equal(crawlSt.urls_discovered, 3);
     assert.equal(crawlSt.sitemap_delta, 3);
+    assert.equal(crawlSt.target_sitemap_urls, 5);
     assert.equal(crawlSt.completion_observable, false);
     assert.equal(crawlSt.progress_source, "sitemap-delta");
     assert.deepEqual(crawlSt.warnings, ["Crawl.requestCount returned 0"]);
@@ -595,8 +662,43 @@ describe("MCP server end-to-end (stdio & Streamable HTTP)", () => {
       await mcp.rpc("tools/call", { name: "spider_list_crawls", arguments: {} })
     );
     assert.equal(crawlList.crawls[0].status, "unknown");
+    assert.equal(crawlList.crawls[0].crawl_requests_made, null);
+    assert.equal(crawlList.crawls[0].new_urls_seen, 3);
     assert.equal(crawlList.crawls[0].sitemap_delta, 3);
+    assert.equal(crawlList.crawls[0].progress_source, "sitemap-delta");
     assert.equal(crawlList.crawls[0].completion_observable, false);
+
+    const recrawlSt = parseTool(
+      await mcp.rpc("tools/call", {
+        name: "spider_get_crawl_status",
+        arguments: { task_id: "8" },
+      })
+    );
+    assert.equal(recrawlSt.status, "unknown");
+    assert.equal(recrawlSt.crawl_requests_made, null);
+    assert.equal(recrawlSt.native_crawl_requests_made, 0);
+    assert.equal(recrawlSt.new_urls_seen, 0);
+    assert.equal(recrawlSt.urls_discovered, 0);
+    assert.equal(recrawlSt.sitemap_delta, 0);
+    assert.equal(recrawlSt.target_sitemap_urls, 5);
+    assert.equal(recrawlSt.progress_source, "sitemap-delta");
+
+    // X1: oversized >10 MiB scan payload must be bounded cleanly without closing stdio transport
+    const oversizedScan = parseTool(
+      await mcp.rpc("tools/call", {
+        name: "get_scan_status",
+        arguments: { task_id: "9" },
+      })
+    );
+    assert.equal(oversizedScan.id, "9");
+    assert.equal(oversizedScan.truncated, true);
+    assert.equal(oversizedScan.issue_events, undefined);
+    assert.ok(oversizedScan.original_bytes > 10 * 1024 * 1024);
+    assert.ok(Buffer.byteLength(JSON.stringify(oversizedScan), "utf8") <= 4 * 1024 * 1024);
+    const afterOversized = parseTool(
+      await mcp.rpc("tools/call", { name: "list_scans", arguments: {} })
+    );
+    assert.equal(afterOversized.count, 1);
   });
 
   it("serves Streamable HTTP transport (--http) with Bearer auth and session lifecycle", async () => {

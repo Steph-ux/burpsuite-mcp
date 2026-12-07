@@ -34,6 +34,8 @@ public final class ProFeaturesManager {
         final String kind; // "crawl" | "active_audit" | "passive_audit" | "crawl_and_audit"
         final List<String> urls;
         final Set<String> targetOrigins;
+        final List<String> excludedPrefixes;
+        final boolean persistentScopeModified;
         final Set<String> baselineSiteMapKeys;
         final String createdAt;
         final long startedAtMs;
@@ -41,15 +43,19 @@ public final class ProFeaturesManager {
         volatile Audit audit;
         volatile boolean stopped;
         volatile int lastSitemapDelta;
+        volatile int lastNativeCrawlReqs;
         volatile long lastProgressAtMs;
         final Set<String> fedKeys = ConcurrentHashMap.newKeySet();
 
         ScanTaskRecord(String id, String kind, List<String> urls,
-                       Set<String> targetOrigins, Set<String> baselineSiteMapKeys) {
+                       Set<String> targetOrigins, List<String> excludedPrefixes,
+                       boolean persistentScopeModified, Set<String> baselineSiteMapKeys) {
             this.id = id;
             this.kind = kind;
             this.urls = urls;
             this.targetOrigins = targetOrigins;
+            this.excludedPrefixes = excludedPrefixes;
+            this.persistentScopeModified = persistentScopeModified;
             this.baselineSiteMapKeys = baselineSiteMapKeys;
             this.createdAt = Instant.now().toString();
             this.startedAtMs = System.currentTimeMillis();
@@ -106,26 +112,72 @@ public final class ProFeaturesManager {
         if (urls.isEmpty() && captured.isEmpty()) {
             throw new IllegalArgumentException("At least one URL or captured request is required");
         }
+        for (String u : urls) {
+            try {
+                URI parsed = URI.create(u);
+                String sch = parsed.getScheme();
+                if (sch == null || (!"http".equalsIgnoreCase(sch) && !"https".equalsIgnoreCase(sch))
+                    || parsed.getHost() == null || parsed.getHost().isBlank()) {
+                    throw new IllegalArgumentException("Invalid target URL: " + u);
+                }
+            } catch (IllegalArgumentException iae) {
+                throw iae;
+            } catch (Exception ex) {
+                throw new IllegalArgumentException("Invalid target URL: " + u);
+            }
+        }
+        if (body.containsKey("captured_requests") && !(body.get("captured_requests") instanceof List<?>)) {
+            throw new IllegalArgumentException("'captured_requests' must be an array");
+        }
 
-        // Apply optional scope rules passed inline to start_scan / spider_start_crawl
-        if (body.get("scope") instanceof Map<?, ?> scopeMap) {
+        // Persistent Burp target.scope mutation is strictly opt-in (apply_scope=true);
+        // default false keeps scan include/exclude rules scoped to this scan task only.
+        boolean applyScope = Boolean.TRUE.equals(
+            BridgeSupport.optionalBool(body.get("apply_scope"), "apply_scope"));
+        List<String> excludedPrefixes = extractScopeStringList(
+            body.get("scope") instanceof Map<?, ?> sm ? sm.get("exclude") : null);
+        if (applyScope && body.get("scope") instanceof Map<?, ?> scopeMap) {
             applyScopeList(scopeMap.get("include"), true);
             applyScopeList(scopeMap.get("exclude"), false);
         }
 
         Object scanConfigs = body.get("scan_configurations");
-        String scanMode = BridgeSupport.asString(body.get("scan_mode"));
+        String scanMode = BridgeSupport.optionalString(body.get("scan_mode"), "scan_mode");
         boolean crawlOnly = (scanConfigs instanceof Collection<?> col && col.isEmpty() && captured.isEmpty() && scanMode == null)
             || "crawl".equalsIgnoreCase(scanMode);
         boolean passiveOnly = "passive_audit".equalsIgnoreCase(scanMode) || !captured.isEmpty();
 
         String id = String.valueOf(nextScanId.getAndIncrement());
         Set<String> origins = extractTargetOrigins(urls);
+        if (!captured.isEmpty()) {
+            List<String> capUrls = new ArrayList<>();
+            for (Object itemObj : captured) {
+                if (!(itemObj instanceof Map<?, ?> m)) {
+                    throw new IllegalArgumentException("Each captured_requests item must be an object");
+                }
+                String reqRaw = BridgeSupport.optionalString(m.get("request"), "captured_requests[].request");
+                if (reqRaw == null || reqRaw.isBlank()) {
+                    throw new IllegalArgumentException("Each captured_requests item requires non-empty 'request'");
+                }
+                String u = BridgeSupport.optionalString(m.get("url"), "captured_requests[].url");
+                String effectiveUrl = (u != null && !u.isBlank()) ? u.trim() : (urls.isEmpty() ? "" : urls.get(0));
+                if (effectiveUrl.isBlank()) {
+                    throw new IllegalArgumentException("captured_requests[] requires 'url' or top-level 'urls'");
+                }
+                URI parsedCap = URI.create(effectiveUrl);
+                if (parsedCap.getHost() == null || parsedCap.getHost().isBlank()) {
+                    throw new IllegalArgumentException("Invalid URL in captured_requests[]: " + effectiveUrl);
+                }
+                if (u != null && !u.isBlank()) capUrls.add(u.trim());
+            }
+            origins.addAll(extractTargetOrigins(capUrls));
+            if (urls.isEmpty()) urls.addAll(capUrls);
+        }
         Set<String> baselineKeys = snapshotTargetSiteMapKeys(origins);
 
         if (crawlOnly) {
             Crawl crawl = api.scanner().startCrawl(CrawlConfiguration.crawlConfiguration(urls.toArray(String[]::new)));
-            ScanTaskRecord rec = new ScanTaskRecord(id, "crawl", urls, origins, baselineKeys);
+            ScanTaskRecord rec = new ScanTaskRecord(id, "crawl", urls, origins, excludedPrefixes, applyScope, baselineKeys);
             rec.crawl = crawl;
             scans.put(id, rec);
             return buildScanSummary(rec);
@@ -139,15 +191,15 @@ public final class ProFeaturesManager {
         String kind = passiveOnly
             ? "passive_audit"
             : ("active_audit".equalsIgnoreCase(scanMode) ? "active_audit" : "crawl_and_audit");
-        ScanTaskRecord rec = new ScanTaskRecord(id, kind, urls, origins, baselineKeys);
+        ScanTaskRecord rec = new ScanTaskRecord(id, kind, urls, origins, excludedPrefixes, applyScope, baselineKeys);
         rec.audit = audit;
 
         if (!captured.isEmpty()) {
             for (Object itemObj : captured) {
                 if (!(itemObj instanceof Map<?, ?> m)) continue;
-                String itemUrl = Optional.ofNullable(BridgeSupport.asString(m.get("url"))).orElse(urls.isEmpty() ? "" : urls.get(0));
-                String reqStr = decodeRawOrBase64(BridgeSupport.asString(m.get("request")));
-                String respStr = decodeRawOrBase64(BridgeSupport.asString(m.get("response")));
+                String itemUrl = Optional.ofNullable(BridgeSupport.optionalString(m.get("url"), "url")).orElse(urls.isEmpty() ? "" : urls.get(0));
+                String reqStr = decodeRawOrBase64(BridgeSupport.optionalString(m.get("request"), "request"));
+                String respStr = decodeRawOrBase64(BridgeSupport.optionalString(m.get("response"), "response"));
                 if (reqStr != null && !reqStr.isEmpty()) {
                     URI u = URI.create(itemUrl);
                     boolean secure = "https".equalsIgnoreCase(u.getScheme());
@@ -160,9 +212,6 @@ public final class ProFeaturesManager {
             }
         } else {
             for (String u : urls) {
-                try {
-                    api.scope().includeInScope(u);
-                } catch (Exception ignored) {}
                 feedUrl(rec, u);
             }
             feedMatchingSiteMapItems(rec);
@@ -176,8 +225,32 @@ public final class ProFeaturesManager {
         return buildScanSummary(rec);
     }
 
+    private static List<String> extractScopeStringList(Object listObj) {
+        List<String> out = new ArrayList<>();
+        if (!(listObj instanceof Collection<?> col)) return out;
+        for (Object item : col) {
+            String u = null;
+            if (item instanceof Map<?, ?> m) {
+                u = BridgeSupport.asString(m.get("rule"));
+                if (u == null) u = BridgeSupport.asString(m.get("url"));
+            } else if (item != null) {
+                u = String.valueOf(item);
+            }
+            if (u != null && !u.isBlank()) out.add(u.trim());
+        }
+        return out;
+    }
+
+    private static boolean isExcludedByTask(ScanTaskRecord rec, String url) {
+        if (url == null || url.isEmpty() || rec.excludedPrefixes.isEmpty()) return false;
+        for (String prefix : rec.excludedPrefixes) {
+            if (url.startsWith(prefix)) return true;
+        }
+        return false;
+    }
+
     private void feedUrl(ScanTaskRecord rec, String u) {
-        if (rec.audit == null || u == null || u.isEmpty()) return;
+        if (rec.audit == null || u == null || u.isEmpty() || isExcludedByTask(rec, u)) return;
         String key = "SEED " + u;
         if (rec.fedKeys.add(key)) {
             try {
@@ -195,6 +268,7 @@ public final class ProFeaturesManager {
             HttpRequest req = item.request();
             HttpService svc = item.httpService();
             if (req == null || svc == null || !matchesTargetOrigin(svc, rec.targetOrigins)) continue;
+            if (isExcludedByTask(rec, req.url())) continue;
             String key = siteMapEntryKey(item);
             if (rec.fedKeys.add(key)) {
                 try {
@@ -336,9 +410,13 @@ public final class ProFeaturesManager {
     }
 
     public Map<String, Object> getScan(String id) {
+        return getScan(id, false, false);
+    }
+
+    public Map<String, Object> getScan(String id, boolean includeEvents, boolean fullDetail) {
         ScanTaskRecord rec = scans.get(id);
         if (rec == null) return null;
-        return buildScanDetail(rec);
+        return buildScanDetail(rec, includeEvents, fullDetail);
     }
 
     public boolean stopScan(String id) {
@@ -399,16 +477,17 @@ public final class ProFeaturesManager {
         Integer crawlErrs = rec.crawl != null ? readTaskInt(rec.crawl::errorCount, "Crawl.errorCount", warnings) : null;
         Integer auditErrs = rec.audit != null ? readTaskInt(rec.audit::errorCount, "Audit.errorCount", warnings) : null;
 
-        int issues = 0;
-        if (rec.audit != null) {
-            try {
-                issues = rec.audit.issues().size();
-            } catch (RuntimeException ex) {
-                String detail = "Audit.issues() failed: " + ex.getClass().getSimpleName() + ": " + ex.getMessage();
-                if (api.logging() != null) api.logging().logToError("[MontoyaBridge] " + detail, ex);
-                warnings.add(detail);
+        if (nativeCrawlReqs != null) {
+            synchronized (rec) {
+                if (nativeCrawlReqs > rec.lastNativeCrawlReqs) {
+                    rec.lastNativeCrawlReqs = nativeCrawlReqs;
+                    rec.lastProgressAtMs = System.currentTimeMillis();
+                }
             }
         }
+
+        TaskIssuesResult issueRes = collectTaskIssues(rec, warnings);
+        int issues = issueRes.issues.size();
 
         String status;
         String statusMsg;
@@ -446,21 +525,25 @@ public final class ProFeaturesManager {
                 long idleMs = System.currentTimeMillis() - rec.lastProgressAtMs;
                 if (idleMs < CRAWL_IDLE_UNKNOWN_MS) {
                     status = "running";
-                    statusMsg = "Crawl running (completion not exposed by Montoya Crawl API; tracking target sitemap delta)";
+                    statusMsg = "Crawl running (Montoya Crawl API does not expose completion or reliable request count; new_urls_seen="
+                        + sm.deltaUrls.size() + ", sitemap_delta=" + sm.deltaRequests + ")";
                 } else {
                     status = "unknown";
-                    statusMsg = "Crawl completion unknown (Montoya Crawl API provides no completion signal; target sitemap delta="
-                        + sm.deltaRequests + ")";
+                    statusMsg = "Crawl completion unknown (Montoya Crawl API provides no completion signal or reliable request count; new_urls_seen="
+                        + sm.deltaUrls.size() + ", sitemap_delta=" + sm.deltaRequests + ")";
                 }
             }
         }
 
-        int effectiveCrawlReqs = (nativeCrawlReqs != null && nativeCrawlReqs > sm.deltaRequests)
-            ? nativeCrawlReqs
-            : sm.deltaRequests;
+        boolean hasNativeReqs = nativeCrawlReqs != null && nativeCrawlReqs > 0;
+        // Never alias sitemap_delta into crawl_requests_made: re-crawling mapped URLs sends requests
+        // while adding 0 new sitemap entries. Leave crawl_requests_made null when Montoya exposes 0/error.
+        Integer crawlRequestsOut = (rec.crawl == null)
+            ? Integer.valueOf(0)
+            : (hasNativeReqs ? nativeCrawlReqs : null);
         String progressSource = (rec.crawl == null)
             ? "audit"
-            : ((nativeCrawlReqs != null && nativeCrawlReqs > sm.deltaRequests) ? "montoya-crawl" : "sitemap-delta");
+            : (hasNativeReqs ? "montoya-crawl" : "sitemap-delta");
 
         Integer combinedErrors = null;
         if (crawlErrs != null || auditErrs != null) {
@@ -476,8 +559,9 @@ public final class ProFeaturesManager {
         out.put("status_message", statusMsg);
         out.put("completion_observable", completionObservable);
         out.put("urls", rec.urls);
-        out.put("crawl_requests_made", effectiveCrawlReqs);
+        out.put("crawl_requests_made", crawlRequestsOut);
         out.put("native_crawl_requests_made", nativeCrawlReqs);
+        out.put("new_urls_seen", sm.deltaUrls.size());
         out.put("sitemap_delta", sm.deltaRequests);
         out.put("urls_discovered", sm.deltaUrls.size());
         out.put("target_sitemap_urls", sm.totalUrls.size());
@@ -486,6 +570,10 @@ public final class ProFeaturesManager {
         out.put("audit_requests_made", nativeAuditReqs != null ? nativeAuditReqs : 0);
         out.put("error_count", combinedErrors);
         out.put("issue_count", issues);
+        out.put("persistent_scope_modified", rec.persistentScopeModified);
+        if (issueRes.source != null) {
+            out.put("issues_source", issueRes.source);
+        }
         out.put("createdAt", rec.createdAt);
         if (!warnings.isEmpty()) {
             out.put("warnings", warnings);
@@ -493,22 +581,96 @@ public final class ProFeaturesManager {
         return out;
     }
 
-    private Map<String, Object> buildScanDetail(ScanTaskRecord rec) {
-        Map<String, Object> detail = buildScanSummary(rec);
-        List<Map<String, Object>> events = new ArrayList<>();
-        List<Map<String, Object>> flatIssues = new ArrayList<>();
-        if (rec.audit != null) {
-            try {
-                for (AuditIssue issue : rec.audit.issues()) {
-                    Map<String, Object> serialized = BridgeSupport.serializeIssue(issue);
-                    flatIssues.add(serialized);
-                    events.add(Map.of("issue", serialized));
-                }
-            } catch (RuntimeException ignored) {}
+    private record TaskIssuesResult(List<Map<String, Object>> issues, String source) {}
+
+    private List<Map<String, Object>> collectSiteMapIssuesForOrigins(Set<String> origins, boolean includeDetails) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (AuditIssue issue : api.siteMap().issues()) {
+            boolean matches = matchesTargetOrigin(issue.httpService(), origins);
+            if (!matches && issue.baseUrl() != null && !issue.baseUrl().isBlank()) {
+                matches = !Collections.disjoint(origins, extractTargetOrigins(List.of(issue.baseUrl())));
+            }
+            if (matches) {
+                out.add(BridgeSupport.serializeIssue(issue, includeDetails));
+            }
         }
-        detail.put("issue_events", events);
-        detail.put("issues", flatIssues);
+        return out;
+    }
+
+    private TaskIssuesResult collectTaskIssues(ScanTaskRecord rec, List<String> warnings) {
+        return collectTaskIssues(rec, warnings, false);
+    }
+
+    private TaskIssuesResult collectTaskIssues(ScanTaskRecord rec, List<String> warnings, boolean includeDetails) {
+        if (rec.audit == null) {
+            return new TaskIssuesResult(Collections.emptyList(), null);
+        }
+        try {
+            List<Map<String, Object>> flat = new ArrayList<>();
+            for (AuditIssue issue : rec.audit.issues()) {
+                flat.add(BridgeSupport.serializeIssue(issue, includeDetails));
+            }
+            return new TaskIssuesResult(flat, "montoya-audit");
+        } catch (UnsupportedOperationException uoe) {
+            warnings.add("Audit.issues() not supported by Montoya; using target-origin siteMap().issues() fallback");
+            return new TaskIssuesResult(collectSiteMapIssuesForOrigins(rec.targetOrigins, includeDetails), "sitemap-origin-fallback");
+        } catch (RuntimeException ex) {
+            String detail = "Audit.issues() failed: " + ex.getClass().getSimpleName() + ": " + ex.getMessage();
+            if (api.logging() != null) api.logging().logToError("[MontoyaBridge] " + detail, ex);
+            warnings.add(detail);
+            return new TaskIssuesResult(collectSiteMapIssuesForOrigins(rec.targetOrigins, includeDetails), "sitemap-origin-fallback");
+        }
+    }
+
+    private Map<String, Object> buildScanDetail(ScanTaskRecord rec, boolean includeEvents, boolean fullDetail) {
+        Map<String, Object> detail = buildScanSummary(rec);
+        List<String> detailWarnings = new ArrayList<>();
+        TaskIssuesResult issueRes = collectTaskIssues(rec, detailWarnings, fullDetail);
+        if (includeEvents) {
+            List<Map<String, Object>> events = new ArrayList<>();
+            for (Map<String, Object> serialized : issueRes.issues) {
+                events.add(Map.of("issue", serialized));
+            }
+            detail.put("issue_events", events);
+        }
+        detail.put("issues", issueRes.issues);
+        detail.put("issue_count", issueRes.issues.size());
+        if (issueRes.source != null) {
+            detail.put("issues_source", issueRes.source);
+        }
+        SiteMapProgress sm = measureSiteMapProgress(rec);
+        detail.put("discovered_urls", new ArrayList<>(sm.deltaUrls));
+        detail.put("target_urls", new ArrayList<>(sm.totalUrls));
         return detail;
+    }
+
+    public Map<String, Object> getScanIssuesPage(String id, int offset, int limit, boolean includeDescriptions) {
+        ScanTaskRecord rec = scans.get(id);
+        if (rec == null) return null;
+        List<String> warnings = new ArrayList<>();
+        TaskIssuesResult res = collectTaskIssues(rec, warnings, includeDescriptions);
+        int totalAvailable = res.issues.size();
+        int from = Math.min(Math.max(0, offset), totalAvailable);
+        int to = Math.min(from + Math.max(1, limit), totalAvailable);
+        List<Map<String, Object>> page = new ArrayList<>(res.issues.subList(from, to));
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("id", rec.id);
+        out.put("task_id", rec.id);
+        out.put("total_available", totalAvailable);
+        out.put("count", page.size());
+        out.put("returned", page.size());
+        out.put("offset", offset);
+        out.put("limit", limit);
+        out.put("truncated", to < totalAvailable);
+        if (res.source != null) {
+            out.put("issues_source", res.source);
+        }
+        if (!warnings.isEmpty()) {
+            out.put("warnings", warnings);
+        }
+        out.put("issues", page);
+        return out;
     }
 
     public List<Map<String, Object>> listIssueDefinitions() {
@@ -552,10 +714,17 @@ public final class ProFeaturesManager {
     }
 
     public Map<String, Object> generateCollaboratorPayload(Map<String, Object> body) {
-        String secret = BridgeSupport.asString(body.get("secret_key"));
+        String customData = null;
+        if (body.containsKey("custom_data") && body.get("custom_data") != null) {
+            customData = BridgeSupport.optionalString(body.get("custom_data"), "custom_data");
+            if (!customData.matches("[A-Za-z0-9]{1,16}")) {
+                throw new IllegalArgumentException(
+                    "Invalid custom_data: Montoya Collaborator requires strictly 1-16 ASCII alphanumeric characters [A-Za-z0-9]");
+            }
+        }
+        String secret = BridgeSupport.optionalString(body.get("secret_key"), "secret_key");
         CollaboratorClient client = ensureCollaborator(secret);
-        String customData = BridgeSupport.asString(body.get("custom_data"));
-        CollaboratorPayload payload = (customData != null && !customData.isBlank())
+        CollaboratorPayload payload = customData != null
             ? client.generatePayload(customData)
             : client.generatePayload();
 

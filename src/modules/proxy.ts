@@ -1,9 +1,14 @@
 import { BurpClient, getBurpClient } from '../utils/burp-client.js';
 import {
+  assertNonNegativeInt,
+  assertPositiveInt,
+  VALID_MATCH_TYPES,
+} from '../utils/validation.js';
+import {
   addLocalMatchReplaceRule,
   deleteLocalMatchReplaceRule,
-  getLocalHistory,
   getLocalHistoryItem,
+  getLocalHistoryPage,
   listLocalMatchReplaceRules,
 } from '../utils/local-store.js';
 
@@ -51,7 +56,7 @@ export function get_proxy_history() {
   return {
     name: 'get_proxy_history',
     description:
-      'Retrieve the Burp Proxy HTTP history. Optionally limit the number of items returned and filter by URL substring.',
+      'Retrieve the Burp Proxy HTTP history with pagination (`limit`, `offset`) and optional URL substring `filter`. Returns `total` / `total_available` across all matching items.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -59,6 +64,11 @@ export function get_proxy_history() {
           type: 'number',
           description: 'Maximum number of history items to return (default 100).',
           default: 100,
+        },
+        offset: {
+          type: 'number',
+          description: 'Zero-based pagination offset into matching items (default 0).',
+          default: 0,
         },
         filter: {
           type: 'string',
@@ -72,9 +82,13 @@ export function get_proxy_history() {
       },
       required: [],
     },
-    async handler(args: { limit?: number; filter?: string; include_body?: boolean }, burpClient?: BurpClient) {
+    async handler(
+      args: { limit?: number; offset?: number; filter?: string; include_body?: boolean },
+      burpClient?: BurpClient,
+    ) {
       const client = resolveClient(burpClient);
-      const limit = args.limit ?? 100;
+      const limit = assertPositiveInt(args.limit, 'limit', 100);
+      const offset = assertNonNegativeInt(args.offset, 'offset', 0);
       const includeBody = args.include_body !== false;
 
       const stripBodies = (list: Array<Record<string, unknown>>) => {
@@ -94,6 +108,7 @@ export function get_proxy_history() {
         async () => {
           const data = (await client.get('/v0.1/proxy/history')) as {
             messages?: Array<Record<string, unknown>>;
+            total_available?: number;
           };
 
           let items: Array<Record<string, unknown>> = data?.messages ?? [];
@@ -110,19 +125,33 @@ export function get_proxy_history() {
             });
           }
 
-          if (items.length > limit) {
-            items = items.slice(0, limit);
-          }
+          const totalAvailable = items.length;
+          const page = items.slice(offset, offset + limit);
 
-          return { mode: 'burp-rest-api', total: items.length, items: stripBodies(items) };
+          return {
+            mode: 'burp-rest-api',
+            total: totalAvailable,
+            total_available: totalAvailable,
+            returned: page.length,
+            offset,
+            limit,
+            truncated: offset + page.length < totalAvailable,
+            items: stripBodies(page),
+          };
         },
         () => {
-          const items = getLocalHistory(limit, args.filter) as unknown as Array<Record<string, unknown>>;
+          const page = getLocalHistoryPage(limit, offset, args.filter);
+          const items = page.items as unknown as Array<Record<string, unknown>>;
           return {
             mode: 'community-local',
-            total: items.length,
+            total: page.total_available,
+            total_available: page.total_available,
+            returned: items.length,
+            offset,
+            limit,
+            truncated: offset + items.length < page.total_available,
             items: stripBodies(items),
-            ...(items.length === 0
+            ...(page.total_available === 0
               ? {
                   note:
                     'No local history recorded yet. Requests sent via repeater_send_request or spider_start_crawl appear here and in Burp Community Proxy History.',
@@ -207,6 +236,9 @@ export function set_proxy_intercept() {
       required: ['enabled'],
     },
     async handler(args: { enabled: boolean }, burpClient?: BurpClient) {
+      if (typeof args.enabled !== 'boolean') {
+        throw new Error(`Invalid enabled (${String(args.enabled)}): must be a boolean true or false.`);
+      }
       const client = resolveClient(burpClient);
 
       return client.withRestFallback(
@@ -351,6 +383,28 @@ type MatchType =
   | 'response_body'
   | 'request_first_line';
 
+/** Normalize Match/Replace rule shape across both add (`match_condition`/`match_type`) and list (`match`/`rule_type`) schemas. */
+function normalizeMatchReplaceRule(raw: Record<string, unknown>) {
+  const matchType = raw.match_type ?? raw.rule_type ?? "request_header";
+  const matchCondition = raw.match_condition ?? raw.match ?? "";
+  const replaceString = raw.replace_string ?? raw.replace ?? "";
+  const isSimple = raw.is_simple_match !== undefined ? Boolean(raw.is_simple_match) : raw.is_regex !== undefined ? !raw.is_regex : true;
+  const isRegex = raw.is_regex !== undefined ? Boolean(raw.is_regex) : !isSimple;
+  return {
+    ...raw,
+    match_type: matchType,
+    match_condition: matchCondition,
+    replace_string: replaceString,
+    is_regex: isRegex,
+    rule_type: raw.rule_type ?? matchType,
+    match: raw.match ?? matchCondition,
+    replace: raw.replace ?? replaceString,
+    is_simple_match: isSimple,
+    enabled: Boolean(raw.enabled ?? true),
+    comment: String(raw.comment ?? ""),
+  };
+}
+
 export function add_proxy_match_replace_rule() {
   return {
     name: 'add_proxy_match_replace_rule',
@@ -405,6 +459,33 @@ export function add_proxy_match_replace_rule() {
       },
       burpClient?: BurpClient,
     ) {
+      if (!VALID_MATCH_TYPES.includes(args.match_type)) {
+        throw new Error(
+          `Invalid match_type (${String(args.match_type)}): must be one of ${VALID_MATCH_TYPES.join(', ')}.`,
+        );
+      }
+      if (typeof args.match_condition !== 'string' || args.match_condition.length === 0) {
+        throw new Error('Invalid match_condition: must be a non-empty string.');
+      }
+      if (typeof args.replace_string !== 'string') {
+        throw new Error('Invalid replace_string: must be a string.');
+      }
+      if (typeof args.enabled !== 'boolean') {
+        throw new Error(`Invalid enabled (${String(args.enabled)}): must be a boolean.`);
+      }
+      if (args.is_regex !== undefined && typeof args.is_regex !== 'boolean') {
+        throw new Error(`Invalid is_regex (${String(args.is_regex)}): must be a boolean.`);
+      }
+      if (args.is_regex) {
+        try {
+          new RegExp(args.match_condition);
+        } catch (err) {
+          throw new Error(
+            `Invalid regular expression in match_condition: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
       const client = resolveClient(burpClient);
 
       const payload = {
@@ -418,12 +499,16 @@ export function add_proxy_match_replace_rule() {
 
       return client.withRestFallback(
         async () => {
-          const data = await client.post('/v0.1/proxy/match_replace_rules', payload);
-          return { created: true, rule: data };
+          const data = (await client.post('/v0.1/proxy/match_replace_rules', payload)) as Record<string, unknown>;
+          return { created: true, rule: normalizeMatchReplaceRule(data) };
         },
         () => {
           const rule = addLocalMatchReplaceRule(payload);
-          return { created: true, mode: 'community-local', rule };
+          return {
+            created: true,
+            mode: 'community-local',
+            rule: normalizeMatchReplaceRule(rule as unknown as Record<string, unknown>),
+          };
         },
       );
     },
@@ -437,7 +522,8 @@ export function add_proxy_match_replace_rule() {
 export function list_proxy_match_replace_rules() {
   return {
     name: 'list_proxy_match_replace_rules',
-    description: 'List all current Burp Proxy match-and-replace rules.',
+    description:
+      'List all current Burp Proxy match-and-replace rules with canonical MCP fields (`match_type`, `match_condition`, `replace_string`, `is_regex`) and REST aliases.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -446,8 +532,19 @@ export function list_proxy_match_replace_rules() {
     async handler(_args: Record<string, never>, burpClient?: BurpClient) {
       const client = resolveClient(burpClient);
       return client.withRestFallback(
-        () => client.get('/v0.1/proxy/match_replace_rules'),
-        () => ({ mode: 'community-local', rules: listLocalMatchReplaceRules() }),
+        async () => {
+          const data = (await client.get('/v0.1/proxy/match_replace_rules')) as {
+            rules?: Array<Record<string, unknown>>;
+          };
+          const rules = (data?.rules ?? []).map(normalizeMatchReplaceRule);
+          return { mode: 'burp-rest-api', count: rules.length, rules };
+        },
+        () => {
+          const rules = listLocalMatchReplaceRules().map((r) =>
+            normalizeMatchReplaceRule(r as unknown as Record<string, unknown>),
+          );
+          return { mode: 'community-local', count: rules.length, rules };
+        },
       );
     },
   };

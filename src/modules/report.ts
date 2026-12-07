@@ -241,8 +241,22 @@ export const REPORT_TOOLS = [
       },
       burpClient?: BurpClient
     ) => {
-      const client = burpClient ?? getBurpClient();
       const format = args.format ?? "markdown";
+      if (format !== "markdown" && format !== "json") {
+        throw new Error(
+          `Unsupported report format ("${String(format)}"): supported formats are "markdown" and "json".`
+        );
+      }
+      if (args.host !== undefined && (typeof args.host !== "string" || !args.host.trim())) {
+        throw new Error("Invalid host: must be a non-empty string.");
+      }
+      if (
+        args.output_path !== undefined &&
+        (typeof args.output_path !== "string" || !args.output_path.trim())
+      ) {
+        throw new Error("Invalid output_path: must be a non-empty string.");
+      }
+      const client = burpClient ?? getBurpClient();
       const includeEndpoints = args.include_endpoints !== false;
 
       const [burpInfo, sitemapData, findingsData] = await Promise.all([
@@ -321,7 +335,7 @@ export const REPORT_TOOLS = [
         fs.writeFileSync(savedPath, content, "utf8");
       }
 
-      return {
+      const result = {
         format,
         ...(savedPath ? { output_path: savedPath, bytes_written: Buffer.byteLength(content, "utf8") } : {}),
         summary: {
@@ -332,6 +346,40 @@ export const REPORT_TOOLS = [
         },
         report: format === "json" ? reportData : content,
       };
+
+      const MAX_INLINE_REPORT_BYTES = 3 * 1024 * 1024;
+      const inlineBytes = Buffer.byteLength(JSON.stringify(result), "utf8");
+      if (inlineBytes > MAX_INLINE_REPORT_BYTES) {
+        if (savedPath) {
+          return {
+            format,
+            output_path: savedPath,
+            bytes_written: Buffer.byteLength(content, "utf8"),
+            summary: result.summary,
+            truncated: true,
+            omitted_inline_report: true,
+            original_bytes: inlineBytes,
+            message:
+              "Full report written to output_path and omitted inline to keep MCP response within safe stdio buffer bounds.",
+          };
+        }
+        const compactMarkdown =
+          format === "json"
+            ? { ...reportData, endpoints: [], findings: sortedFindings.slice(0, 50) }
+            : content.slice(0, MAX_INLINE_REPORT_BYTES - 4096) +
+              "\n\n...\n_[Report truncated for inline MCP transport; pass output_path to save the full report on disk]_\n";
+        return {
+          format,
+          truncated: true,
+          original_bytes: inlineBytes,
+          summary: result.summary,
+          message:
+            "Report exceeded 3 MiB inline limit and was truncated; pass output_path to save the complete file to disk.",
+          report: compactMarkdown,
+        };
+      }
+
+      return result;
     },
   },
 ];

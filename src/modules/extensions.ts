@@ -1,5 +1,6 @@
 import { BurpClient } from '../utils/burp-client.js';
 import { getLocalHistoryItem } from '../utils/local-store.js';
+import { assertPositiveInt } from '../utils/validation.js';
 
 function communityRestNotice(toolName: string, extra?: string) {
   return {
@@ -7,7 +8,7 @@ function communityRestNotice(toolName: string, extra?: string) {
     mode: 'community-no-rest-api',
     tool: toolName,
     message:
-      `${toolName} requires the Burp REST API on port 1337 (native in BurpSuite Pro, or via the optional Community bridge extension burp-extension/burp_mcp_bridge.py).` +
+      `${toolName} requires the Burp REST API on port 1337 (native in BurpSuite Pro, or via the bridge extension burp-extension/burpsuite-mcp-bridge.jar [recommended] or burp-extension/burp_mcp_bridge.py).` +
       (extra ? ` ${extra}` : ''),
   };
 }
@@ -44,10 +45,22 @@ const extensions_list: McpTool = {
   },
   async handler(_args, burpClient) {
     return burpClient.withRestFallback(
-      () => burpClient.get('/v0.1/extensions'),
+      async () => {
+        const raw = await burpClient.get<unknown>('/v0.1/extensions');
+        const items = Array.isArray(raw)
+          ? raw
+          : ((raw as Record<string, unknown>)?.items as unknown[]) ?? [];
+        return {
+          mode: 'burp-rest-api',
+          count: items.length,
+          items,
+        };
+      },
       () => ({
         ...communityRestNotice('extensions_list'),
+        count: 0,
         extensions: [],
+        items: [],
       }),
     );
   },
@@ -288,6 +301,7 @@ const burp_get_version: McpTool = {
       () => ({
         mode: 'community-no-rest-api',
         edition: 'Community (or Pro without REST API enabled)',
+        hint: 'Port 1337 is unreachable. If BurpSuite Pro is installed, start Burp Pro and load burp-extension/burpsuite-mcp-bridge.jar (or set BURP_EDITION=pro to disable Community fallback).',
         rest_api_reachable: false,
         rest_api_url: burpClient.apiBaseUrl,
         proxy_url: burpClient.proxyBaseUrl,
@@ -324,7 +338,7 @@ const burp_update_configuration: McpTool = {
   description:
     'Update BurpSuite project configuration. ' +
     'Pass a partial or full configuration object matching the Burp project options schema. ' +
-    'Unknown keys are ignored by BurpSuite.',
+    'In Montoya Bridge mode, unknown top-level/nested keys and empty/non-object payloads are rejected with HTTP 400.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -340,6 +354,9 @@ const burp_update_configuration: McpTool = {
   },
   async handler(args, burpClient) {
     const { config } = args as { config: Record<string, unknown> };
+    if (!config || typeof config !== 'object' || Array.isArray(config) || Object.keys(config).length === 0) {
+      throw new Error('Invalid config: must be a non-empty JSON configuration object.');
+    }
     return burpClient.withRestFallback(
       async () => {
         const data = await burpClient.put('/v0.1/burp/configuration', config);
@@ -355,9 +372,8 @@ const burp_update_configuration: McpTool = {
 const burp_save_state: McpTool = {
   name: 'burp_save_state',
   description:
-    'Save the current BurpSuite project state to a file. ' +
-    'The file_path must be accessible to the machine running BurpSuite. ' +
-    'Uses GET /v0.1/burp/exportstate when available.',
+    'Save the current BurpSuite project state to a file (legacy REST endpoint GET /v0.1/burp/exportstate). ' +
+    'Note: Burp Montoya API does not expose binary .burp project export; use session_save for portable JSON snapshots or File -> Save Project in the UI.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -378,22 +394,18 @@ const burp_save_state: McpTool = {
           const data = await burpClient.get('/v0.1/burp/exportstate', {
             params: { file_path },
           } as Parameters<BurpClient['get']>[1]);
-          return { success: true, file_path, response: data };
+          return { success: true, supported: true, file_path, response: data };
         } catch (err) {
           if (BurpClient.isConnectionError(err)) throw err;
-          try {
-            const data = await burpClient.post('/v0.1/burp/exportstate', { file_path });
-            return { success: true, file_path, response: data };
-          } catch (postErr) {
-            if (BurpClient.isConnectionError(postErr)) throw postErr;
-            return {
-              success: false,
-              message:
-                'BurpSuite REST API v0.1 may not support programmatic state export on this build. ' +
-                'Please save the project state manually via File → Save Project.',
-              file_path,
-            };
-          }
+          return {
+            success: false,
+            supported: false,
+            alternative: 'session_save',
+            message:
+              'Programmatic .burp state export is not supported by Montoya Bridge or Burp Suite REST API v0.1. ' +
+              'Use session_save to snapshot history/scope/rules to JSON, or File -> Save Project in the Burp GUI.',
+            file_path,
+          };
         }
       },
       () => communityRestNotice('burp_save_state', 'Project state saving is a BurpSuite Pro feature.'),

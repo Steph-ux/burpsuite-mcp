@@ -40,7 +40,6 @@ public final class MontoyaBridgeExtension implements BurpExtension {
     private HttpServer server;
     private String apiKey = "";
     private final List<String> outputLog = new CopyOnWriteArrayList<>();
-    private final Map<String, List<Map<String, Object>>> trackedScope = new LinkedHashMap<>();
 
     @Override
     public Set<EnhancedCapability> enhancedCapabilities() {
@@ -50,8 +49,6 @@ public final class MontoyaBridgeExtension implements BurpExtension {
     @Override
     public void initialize(MontoyaApi api) {
         this.api = api;
-        this.trackedScope.put("include", new CopyOnWriteArrayList<>());
-        this.trackedScope.put("exclude", new CopyOnWriteArrayList<>());
 
         api.extension().setName(BRIDGE_NAME);
         this.proxyMgr = new ProxyManager(api);
@@ -141,8 +138,29 @@ public final class MontoyaBridgeExtension implements BurpExtension {
 
             if ("PUT".equals(method) && "/v0.1/burp/configuration".equals(path)) {
                 String raw = BridgeSupport.readBodyString(exchange);
+                Map<String, Object> incoming = JsonCodec.parseStrictObject(raw);
+                if (incoming.isEmpty()) {
+                    BridgeSupport.sendJson(exchange, 400, Map.of("error", "Configuration body must be a non-empty JSON object"));
+                    return;
+                }
+                String beforeRaw = api.burpSuite().exportProjectOptionsAsJson();
+                Map<String, Object> beforeMap = JsonCodec.parseObject(beforeRaw);
+                List<String> unknownKeys = new ArrayList<>();
+                collectUnknownConfigKeys(incoming, beforeMap, "", unknownKeys);
+                if (!unknownKeys.isEmpty()) {
+                    BridgeSupport.sendJson(exchange, 400, Map.of(
+                        "error", "Unknown configuration key(s): " + String.join(", ", unknownKeys),
+                        "unknown_keys", unknownKeys
+                    ));
+                    return;
+                }
                 api.burpSuite().importProjectOptionsFromJson(raw);
-                BridgeSupport.sendJson(exchange, 200, Map.of("updated", true));
+                String afterRaw = api.burpSuite().exportProjectOptionsAsJson();
+                BridgeSupport.sendJson(exchange, 200, Map.of(
+                    "updated", true,
+                    "changed", !beforeRaw.equals(afterRaw),
+                    "applied_keys", new ArrayList<>(incoming.keySet())
+                ));
                 return;
             }
 
@@ -150,7 +168,7 @@ public final class MontoyaBridgeExtension implements BurpExtension {
                 TaskExecutionEngine engine = api.burpSuite().taskExecutionEngine();
                 if ("POST".equals(method) || "PUT".equals(method)) {
                     Map<String, Object> body = BridgeSupport.readJsonBody(exchange);
-                    String desired = Optional.ofNullable(BridgeSupport.asString(body.get("state"))).orElse("").toUpperCase(Locale.ROOT);
+                    String desired = Optional.ofNullable(BridgeSupport.optionalString(body.get("state"), "state")).orElse("").toUpperCase(Locale.ROOT);
                     if ("PAUSED".equals(desired)) {
                         engine.setState(TaskExecutionEngine.TaskExecutionEngineState.PAUSED);
                     } else if ("RUNNING".equals(desired)) {
@@ -168,11 +186,13 @@ public final class MontoyaBridgeExtension implements BurpExtension {
             if ("GET".equals(method) && "/v0.1/proxy/history".equals(path)) {
                 boolean includeBody = !"false".equalsIgnoreCase(query.getOrDefault("include_body", "true"));
                 String filter = query.getOrDefault("filter", "").toLowerCase(Locale.ROOT);
-                Integer limit = BridgeSupport.asInt(query.get("limit"));
+                Integer limit = BridgeSupport.parsePositiveIntParam(query, "limit");
+                Integer parsedOffset = BridgeSupport.parseNonNegativeIntParam(query, "offset");
+                int offset = parsedOffset != null ? parsedOffset : 0;
                 boolean inScopeOnly = "true".equalsIgnoreCase(query.get("in_scope"));
 
                 List<ProxyHttpRequestResponse> raw = api.proxy().history();
-                List<Map<String, Object>> messages = new ArrayList<>();
+                List<Map<String, Object>> filtered = new ArrayList<>();
                 for (int i = 0; i < raw.size(); i++) {
                     ProxyHttpRequestResponse item = raw.get(i);
                     HttpRequest req = item.finalRequest() != null ? item.finalRequest() : item.request();
@@ -181,15 +201,26 @@ public final class MontoyaBridgeExtension implements BurpExtension {
                     if (!filter.isEmpty() && !reqUrl.toLowerCase(Locale.ROOT).contains(filter)) {
                         continue;
                     }
-                    messages.add(BridgeSupport.serializeProxyEntry(item, i + 1, includeBody, 16384));
-                    if (limit != null && messages.size() >= limit) break;
+                    filtered.add(BridgeSupport.serializeProxyEntry(item, i + 1, includeBody, 16384));
                 }
-                BridgeSupport.sendJson(exchange, 200, Map.of("messages", messages));
+                int totalAvailable = filtered.size();
+                int from = Math.min(offset, totalAvailable);
+                int to = limit != null ? Math.min(from + limit, totalAvailable) : totalAvailable;
+                List<Map<String, Object>> page = filtered.subList(from, to);
+                BridgeSupport.sendJson(exchange, 200, Map.of(
+                    "total_available", totalAvailable,
+                    "offset", offset,
+                    "returned", page.size(),
+                    "messages", page
+                ));
                 return;
             }
 
             if ("GET".equals(method) && path.startsWith("/v0.1/proxy/history/")) {
-                int targetId = Integer.parseInt(path.substring(path.lastIndexOf('/') + 1));
+                int targetId = BridgeSupport.optionalInt(path.substring(path.lastIndexOf('/') + 1), "id");
+                if (targetId < 1) {
+                    throw new IllegalArgumentException("id must be a positive integer >= 1");
+                }
                 List<ProxyHttpRequestResponse> raw = api.proxy().history();
                 ProxyHttpRequestResponse match = null;
                 for (ProxyHttpRequestResponse item : raw) {
@@ -209,7 +240,11 @@ public final class MontoyaBridgeExtension implements BurpExtension {
             if ("GET".equals(method) && "/v0.1/proxy/websockets".equals(path)) {
                 String filter = query.getOrDefault("filter", "").toLowerCase(Locale.ROOT);
                 String dirFilter = query.getOrDefault("direction", "").toUpperCase(Locale.ROOT);
-                Integer limit = BridgeSupport.asInt(query.get("limit"));
+                if (!dirFilter.isEmpty()
+                    && !"CLIENT_TO_SERVER".equals(dirFilter) && !"SERVER_TO_CLIENT".equals(dirFilter)) {
+                    throw new IllegalArgumentException("direction must be CLIENT_TO_SERVER or SERVER_TO_CLIENT");
+                }
+                Integer limit = BridgeSupport.parsePositiveIntParam(query, "limit");
 
                 List<ProxyWebSocketMessage> wsList = api.proxy().webSocketHistory();
                 List<Map<String, Object>> messages = new ArrayList<>();
@@ -241,7 +276,7 @@ public final class MontoyaBridgeExtension implements BurpExtension {
             // ── Proxy Intercept & Match/Replace ───────────────
             if ("PUT".equals(method) && ("/v0.1/proxy/intercept_requests".equals(path) || "/v0.1/proxy/intercept_responses".equals(path))) {
                 Map<String, Object> body = BridgeSupport.readJsonBody(exchange);
-                boolean enabled = "enabled".equalsIgnoreCase(BridgeSupport.asString(body.get("intercept")));
+                boolean enabled = parseInterceptEnabled(body);
                 BridgeSupport.sendJson(exchange, 200, proxyMgr.setIntercept(path.endsWith("intercept_requests"), enabled));
                 return;
             }
@@ -257,7 +292,7 @@ public final class MontoyaBridgeExtension implements BurpExtension {
                     String itemId = parts[3];
                     String action = parts[4];
                     Map<String, Object> body = BridgeSupport.readJsonBody(exchange);
-                    String modReq = "forward".equals(action) ? BridgeSupport.asString(body.get("request")) : null;
+                    String modReq = "forward".equals(action) ? BridgeSupport.optionalString(body.get("request"), "request") : null;
                     boolean ok = proxyMgr.resolvePending(itemId, action, modReq);
                     BridgeSupport.sendJson(exchange, ok ? 200 : 404,
                         ok ? Map.of("ok", true, "id", itemId, "action", action)
@@ -314,7 +349,7 @@ public final class MontoyaBridgeExtension implements BurpExtension {
             }
 
             if ("GET".equals(method) && "/v0.1/target/scope".equals(path)) {
-                BridgeSupport.sendJson(exchange, 200, trackedScope);
+                BridgeSupport.sendJson(exchange, 200, readLiveScope());
                 return;
             }
 
@@ -327,9 +362,7 @@ public final class MontoyaBridgeExtension implements BurpExtension {
 
             if ("PUT".equals(method) && "/v0.1/target/scope".equals(path)) {
                 Map<String, Object> body = BridgeSupport.readJsonBody(exchange);
-                updateScope(body.get("include"), true);
-                updateScope(body.get("exclude"), false);
-                BridgeSupport.sendJson(exchange, 200, Map.of("updated", true));
+                BridgeSupport.sendJson(exchange, 200, replaceScope(body));
                 return;
             }
 
@@ -355,13 +388,41 @@ public final class MontoyaBridgeExtension implements BurpExtension {
                 return;
             }
 
+            if ("GET".equals(method) && path.matches("/v0.1/scan/[^/]+/issues")) {
+                if (!proMgr.isProfessional()) {
+                    BridgeSupport.sendJson(exchange, 501, Map.of("error", "Endpoint not supported by Community Bridge"));
+                    return;
+                }
+                String[] parts = path.split("/");
+                String taskId = parts[3];
+                Integer limit = BridgeSupport.parsePositiveIntParam(query, "limit");
+                int pageLimit = limit != null ? limit : 50;
+                int offset = 0;
+                if (query.containsKey("offset")) {
+                    Integer parsedOff = BridgeSupport.optionalInt(query.get("offset"), "offset");
+                    if (parsedOff == null || parsedOff < 0) {
+                        throw new IllegalArgumentException("offset must be a non-negative integer >= 0");
+                    }
+                    offset = parsedOff;
+                }
+                boolean includeDesc = !"false".equalsIgnoreCase(query.getOrDefault("include_descriptions", "true"));
+                Map<String, Object> page = proMgr.getScanIssuesPage(taskId, offset, pageLimit, includeDesc);
+                BridgeSupport.sendJson(exchange, page != null ? 200 : 404,
+                    page != null ? page : Map.of("error", "Scan task not found", "task_id", taskId));
+                return;
+            }
+
             if ("GET".equals(method) && path.startsWith("/v0.1/scan/")) {
                 if (!proMgr.isProfessional()) {
                     BridgeSupport.sendJson(exchange, 501, Map.of("error", "Endpoint not supported by Community Bridge"));
                     return;
                 }
                 String taskId = path.substring(path.lastIndexOf('/') + 1);
-                Map<String, Object> detail = proMgr.getScan(taskId);
+                boolean includeEvents = "1".equals(query.get("events"))
+                    || "true".equalsIgnoreCase(query.get("include_events"));
+                boolean fullDetail = "1".equals(query.get("full"))
+                    || "true".equalsIgnoreCase(query.get("full_detail"));
+                Map<String, Object> detail = proMgr.getScan(taskId, includeEvents, fullDetail);
                 BridgeSupport.sendJson(exchange, detail != null ? 200 : 404,
                     detail != null ? detail : Map.of("error", "Scan task not found", "task_id", taskId));
                 return;
@@ -423,17 +484,37 @@ public final class MontoyaBridgeExtension implements BurpExtension {
 
             if ("POST".equals(method) && "/v0.1/bambda".equals(path)) {
                 Map<String, Object> body = BridgeSupport.readJsonBody(exchange);
-                String script = BridgeSupport.asString(body.get("script"));
-                if (script == null || script.isBlank()) {
-                    BridgeSupport.sendJson(exchange, 400, Map.of("error", "script is required"));
+                String rawScript = body.containsKey("script")
+                    ? BridgeSupport.optionalString(body.get("script"), "script")
+                    : BridgeSupport.optionalString(body.get("source"), "source");
+                if (rawScript == null || rawScript.isBlank()) {
+                    BridgeSupport.sendJson(exchange, 400, Map.of("error", "script (or source) is required"));
                     return;
                 }
-                BambdaImportResult res = api.bambda().importBambda(script);
-                BridgeSupport.sendJson(exchange, 200, Map.of(
-                    "status", res.status().name(),
-                    "ok", res.status() == BambdaImportResult.Status.LOADED_WITHOUT_ERRORS,
-                    "errors", res.importErrors()
-                ));
+                String bambdaId = Optional.ofNullable(BridgeSupport.optionalString(body.get("id"), "id"))
+                    .filter(s -> !s.isBlank())
+                    .orElse(UUID.randomUUID().toString());
+                String name = Optional.ofNullable(BridgeSupport.optionalString(body.get("name"), "name"))
+                    .filter(s -> !s.isBlank())
+                    .orElse("MCP Bambda");
+                String function = Optional.ofNullable(BridgeSupport.optionalString(body.get("function"), "function"))
+                    .filter(s -> !s.isBlank())
+                    .orElse("VIEW_FILTER");
+                String location = Optional.ofNullable(BridgeSupport.optionalString(body.get("location"), "location"))
+                    .filter(s -> !s.isBlank())
+                    .orElse("PROXY_HTTP_HISTORY");
+
+                String yamlDoc = buildBambdaYamlDocument(rawScript, bambdaId, name, function, location);
+                BambdaImportResult res = api.bambda().importBambda(yamlDoc);
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("status", res.status().name());
+                out.put("ok", res.status() == BambdaImportResult.Status.LOADED_WITHOUT_ERRORS);
+                out.put("errors", res.importErrors());
+                out.put("id", bambdaId);
+                out.put("name", name);
+                out.put("function", function);
+                out.put("location", location);
+                BridgeSupport.sendJson(exchange, 200, out);
                 return;
             }
 
@@ -471,19 +552,21 @@ public final class MontoyaBridgeExtension implements BurpExtension {
             // ── Repeater / Intruder / Organizer UI ────────────
             if ("POST".equals(method) && "/v0.1/repeater".equals(path)) {
                 Map<String, Object> body = BridgeSupport.readJsonBody(exchange);
+                BridgeSupport.requireRequestContent(body);
                 HttpService svc = BridgeSupport.resolveService(body, null);
                 HttpRequest req = BridgeSupport.buildHttpRequest(body, svc);
-                String tab = Optional.ofNullable(BridgeSupport.asString(body.get("tab_name"))).orElse("MCP");
+                String tab = Optional.ofNullable(BridgeSupport.optionalString(body.get("tab_name"), "tab_name")).orElse("MCP");
                 api.repeater().sendToRepeater(req, tab);
-                BridgeSupport.sendJson(exchange, 200, Map.of("sent", true, "host", svc.host(), "port", svc.port()));
+                BridgeSupport.sendJson(exchange, 200, uiQueueResponse("Burp Repeater", svc, Map.of("tab", tab)));
                 return;
             }
 
             if ("POST".equals(method) && "/v0.1/intruder".equals(path)) {
                 Map<String, Object> body = BridgeSupport.readJsonBody(exchange);
+                BridgeSupport.requireRequestContent(body);
                 HttpService svc = BridgeSupport.resolveService(body, null);
-                String rawMarked = BridgeSupport.asString(body.get("request_template"));
-                String tab = Optional.ofNullable(BridgeSupport.asString(body.get("tab_name"))).orElse("MCP");
+                String rawMarked = BridgeSupport.optionalString(body.get("request_template"), "request_template");
+                String tab = Optional.ofNullable(BridgeSupport.optionalString(body.get("tab_name"), "tab_name")).orElse("MCP");
                 if (rawMarked != null && !rawMarked.isBlank() && rawMarked.contains("§")) {
                     HttpRequestTemplate tmpl = BridgeSupport.buildIntruderTemplate(rawMarked);
                     api.intruder().sendToIntruder(svc, tmpl, tab);
@@ -491,12 +574,12 @@ public final class MontoyaBridgeExtension implements BurpExtension {
                     HttpRequest req = BridgeSupport.buildHttpRequest(body, svc);
                     api.intruder().sendToIntruder(req, tab);
                 }
-                BridgeSupport.sendJson(exchange, 200, Map.of("sent", true, "host", svc.host(), "port", svc.port(), "tab", tab));
+                BridgeSupport.sendJson(exchange, 200, uiQueueResponse("Burp Intruder", svc, Map.of("tab", tab)));
                 return;
             }
 
             if ("GET".equals(method) && "/v0.1/organizer".equals(path)) {
-                Integer limit = BridgeSupport.asInt(query.get("limit"));
+                Integer limit = BridgeSupport.parsePositiveIntParam(query, "limit");
                 List<OrganizerItem> items = api.organizer().items();
                 List<Map<String, Object>> out = new ArrayList<>();
                 for (OrganizerItem oi : items) {
@@ -514,14 +597,17 @@ public final class MontoyaBridgeExtension implements BurpExtension {
 
             if ("POST".equals(method) && "/v0.1/organizer".equals(path)) {
                 Map<String, Object> body = BridgeSupport.readJsonBody(exchange);
-                Integer proxyId = BridgeSupport.asInt(body.get("proxy_history_id"));
+                Integer proxyId = BridgeSupport.optionalInt(body.get("proxy_history_id"), "proxy_history_id");
                 if (proxyId != null) {
+                    if (proxyId < 1) {
+                        throw new IllegalArgumentException("proxy_history_id must be >= 1");
+                    }
                     List<ProxyHttpRequestResponse> hist = api.proxy().history();
                     ProxyHttpRequestResponse match = null;
                     for (ProxyHttpRequestResponse item : hist) {
                         if (item.id() == proxyId) { match = item; break; }
                     }
-                    if (match == null && proxyId >= 1 && proxyId <= hist.size()) match = hist.get(proxyId - 1);
+                    if (match == null && proxyId <= hist.size()) match = hist.get(proxyId - 1);
                     if (match == null) {
                         BridgeSupport.sendJson(exchange, 404, Map.of("error", "Proxy history item not found"));
                         return;
@@ -530,18 +616,25 @@ public final class MontoyaBridgeExtension implements BurpExtension {
                     HttpResponse resp = match.hasResponse() ? match.response() : null;
                     if (resp != null) api.organizer().sendToOrganizer(HttpRequestResponse.httpRequestResponse(req, resp));
                     else api.organizer().sendToOrganizer(req);
-                    BridgeSupport.sendJson(exchange, 200, Map.of("sent", true, "proxy_history_id", proxyId));
+                    BridgeSupport.sendJson(exchange, 200, Map.of(
+                        "queued_to_ui", true,
+                        "loaded_in_ui", true,
+                        "network_sent", false,
+                        "proxy_history_id", proxyId,
+                        "note", "Loaded request into Burp Organizer UI; no network traffic was sent."
+                    ));
                     return;
                 }
+                BridgeSupport.requireRequestContent(body);
                 HttpService svc = BridgeSupport.resolveService(body, null);
                 HttpRequest req = BridgeSupport.buildHttpRequest(body, svc);
-                String respRaw = BridgeSupport.asString(body.get("response"));
+                String respRaw = BridgeSupport.optionalString(body.get("response"), "response");
                 if (respRaw != null && !respRaw.isBlank()) {
                     api.organizer().sendToOrganizer(HttpRequestResponse.httpRequestResponse(req, HttpResponse.httpResponse(respRaw)));
                 } else {
                     api.organizer().sendToOrganizer(req);
                 }
-                BridgeSupport.sendJson(exchange, 200, Map.of("sent", true, "host", svc.host(), "port", svc.port()));
+                BridgeSupport.sendJson(exchange, 200, uiQueueResponse("Burp Organizer", svc, Map.of()));
                 return;
             }
 
@@ -602,23 +695,244 @@ public final class MontoyaBridgeExtension implements BurpExtension {
         }
     }
 
-    private void updateScope(Object rawList, boolean include) {
-        if (!(rawList instanceof Collection<?> col)) return;
-        List<Map<String, Object>> bucket = trackedScope.get(include ? "include" : "exclude");
-        for (Object item : col) {
-            String u = null;
-            if (item instanceof Map<?, ?> m) {
-                u = Optional.ofNullable(BridgeSupport.asString(m.get("url"))).orElse(BridgeSupport.asString(m.get("rule")));
-            } else if (item != null) {
-                u = String.valueOf(item);
+    private static Map<String, Object> uiQueueResponse(String targetUi, HttpService svc, Map<String, Object> extra) {
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("queued_to_ui", true);
+        res.put("loaded_in_ui", true);
+        res.put("network_sent", false);
+        res.put("host", svc.host());
+        res.put("port", svc.port());
+        res.put("protocol", svc.secure() ? "https" : "http");
+        res.putAll(extra);
+        res.put("note", "Loaded into " + targetUi + " UI; no network traffic was sent and target reachability was not checked.");
+        return res;
+    }
+
+    private static boolean parseInterceptEnabled(Map<String, Object> body) {
+        if (body.containsKey("intercept")) {
+            Object raw = body.get("intercept");
+            if (!(raw instanceof String s)) {
+                throw new IllegalArgumentException("'intercept' must be 'enabled' or 'disabled'");
             }
-            if (u == null || u.isBlank()) continue;
-            if (include) api.scope().includeInScope(u);
-            else api.scope().excludeFromScope(u);
-            final String fu = u;
-            if (bucket.stream().noneMatch(r -> fu.equals(r.get("url")))) {
-                bucket.add(Map.of("url", fu, "enabled", Boolean.TRUE));
+            if ("enabled".equalsIgnoreCase(s)) return true;
+            if ("disabled".equalsIgnoreCase(s)) return false;
+            throw new IllegalArgumentException("'intercept' must be 'enabled' or 'disabled' (got '" + s + "')");
+        }
+        if (body.containsKey("enabled")) {
+            Boolean val = BridgeSupport.optionalBool(body.get("enabled"), "enabled");
+            if (val != null) return val;
+        }
+        throw new IllegalArgumentException("Body must specify boolean 'enabled' or 'intercept' ('enabled'|'disabled')");
+    }
+
+    private static void collectUnknownConfigKeys(Map<?, ?> incoming, Map<?, ?> known, String prefix, List<String> unknown) {
+        if (known == null || known.isEmpty()) return;
+        for (Map.Entry<?, ?> e : incoming.entrySet()) {
+            String key = String.valueOf(e.getKey());
+            String path = prefix.isEmpty() ? key : prefix + "." + key;
+            if (!known.containsKey(key)) {
+                unknown.add(path);
+                continue;
+            }
+            Object subIn = e.getValue();
+            Object subKnown = known.get(key);
+            if (subIn instanceof Map<?, ?> mIn && subKnown instanceof Map<?, ?> mKnown && !mKnown.isEmpty()) {
+                collectUnknownConfigKeys(mIn, mKnown, path, unknown);
             }
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> extractRawScopeMap() {
+        String exported = api.burpSuite().exportProjectOptionsAsJson("target.scope");
+        Map<String, Object> root = JsonCodec.parseObject(exported);
+        if (root.get("target") instanceof Map<?, ?> targetMap) {
+            if (targetMap.get("scope") instanceof Map<?, ?> scopeMap) {
+                return (Map<String, Object>) scopeMap;
+            }
+        }
+        if (root.get("scope") instanceof Map<?, ?> scopeMap) {
+            return (Map<String, Object>) scopeMap;
+        }
+        return root;
+    }
+
+    private static List<Map<String, Object>> normalizeExportedScopeRules(Object rawList, boolean includeUrlAlias) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (!(rawList instanceof Collection<?> col)) return out;
+        for (Object item : col) {
+            if (!(item instanceof Map<?, ?> m)) continue;
+            Map<String, Object> copy = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> e : m.entrySet()) {
+                copy.put(String.valueOf(e.getKey()), e.getValue());
+            }
+            if (includeUrlAlias) {
+                Object prefix = copy.get("prefix");
+                if (prefix instanceof String ps && !ps.isBlank() && !copy.containsKey("url")) {
+                    copy.put("url", ps);
+                }
+            } else {
+                copy.remove("url");
+            }
+            out.add(copy);
+        }
+        return out;
+    }
+
+    private Map<String, Object> readLiveScope() {
+        Map<String, Object> raw = extractRawScopeMap();
+        boolean advancedMode = Boolean.TRUE.equals(raw.get("advanced_mode"));
+        List<Map<String, Object>> include = normalizeExportedScopeRules(raw.get("include"), true);
+        List<Map<String, Object>> exclude = normalizeExportedScopeRules(raw.get("exclude"), true);
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("advanced_mode", advancedMode);
+        res.put("include", include);
+        res.put("exclude", exclude);
+        res.put("included_count", include.size());
+        res.put("excluded_count", exclude.size());
+        return res;
+    }
+
+    private static String validateScopeUrl(String rawUrl, String fieldName) {
+        if (rawUrl == null || rawUrl.isBlank()) {
+            throw new IllegalArgumentException(fieldName + " entry URL/prefix must be non-empty");
+        }
+        String trimmed = rawUrl.trim();
+        URI u = URI.create(trimmed);
+        String scheme = u.getScheme();
+        if (scheme == null || (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))
+            || u.getHost() == null || u.getHost().isBlank()) {
+            throw new IllegalArgumentException(
+                "Invalid " + fieldName + " URL/prefix ('" + trimmed + "'): expected http:// or https:// URL with host");
+        }
+        return trimmed;
+    }
+
+    private static List<Map<String, Object>> parseIncomingScopeEntries(Object rawList, String fieldName, boolean[] hasAdvanced) {
+        if (!(rawList instanceof Collection<?> col)) {
+            throw new IllegalArgumentException("'" + fieldName + "' must be an array");
+        }
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Object item : col) {
+            if (item instanceof String s) {
+                String valid = validateScopeUrl(s, fieldName);
+                Map<String, Object> entry = new LinkedHashMap<>();
+                entry.put("enabled", Boolean.TRUE);
+                entry.put("include_subdomains", Boolean.FALSE);
+                entry.put("prefix", valid);
+                out.add(entry);
+            } else if (item instanceof Map<?, ?> m) {
+                boolean enabled = Optional.ofNullable(
+                    BridgeSupport.optionalBool(m.get("enabled"), fieldName + "[].enabled")).orElse(Boolean.TRUE);
+                Object urlObj = m.containsKey("url") ? m.get("url")
+                    : (m.containsKey("prefix") ? m.get("prefix") : m.get("rule"));
+                if (urlObj != null) {
+                    String valid = validateScopeUrl(BridgeSupport.optionalString(urlObj, fieldName + "[].url"), fieldName);
+                    boolean subs = Optional.ofNullable(
+                        BridgeSupport.optionalBool(m.get("include_subdomains"), fieldName + "[].include_subdomains"))
+                        .orElse(Boolean.FALSE);
+                    Map<String, Object> entry = new LinkedHashMap<>();
+                    entry.put("enabled", enabled);
+                    entry.put("include_subdomains", subs);
+                    entry.put("prefix", valid);
+                    out.add(entry);
+                } else if (m.get("host") instanceof String hostRegex && !hostRegex.isBlank()) {
+                    hasAdvanced[0] = true;
+                    Map<String, Object> entry = new LinkedHashMap<>();
+                    for (Map.Entry<?, ?> e : m.entrySet()) {
+                        entry.put(String.valueOf(e.getKey()), e.getValue());
+                    }
+                    entry.put("enabled", enabled);
+                    out.add(entry);
+                } else {
+                    throw new IllegalArgumentException(fieldName + " rule object must provide valid 'url', 'prefix', or 'host'");
+                }
+            } else {
+                throw new IllegalArgumentException("Invalid entry in '" + fieldName + "': expected URL string or rule object");
+            }
+        }
+        return out;
+    }
+
+    private Map<String, Object> replaceScope(Map<String, Object> body) {
+        boolean hasInclude = body.containsKey("include");
+        boolean hasExclude = body.containsKey("exclude");
+        if (!hasInclude && !hasExclude) {
+            throw new IllegalArgumentException("Request body must contain at least one of 'include' or 'exclude' array");
+        }
+        Boolean explicitAdvanced = body.containsKey("advanced_mode")
+            ? BridgeSupport.optionalBool(body.get("advanced_mode"), "advanced_mode")
+            : null;
+
+        Map<String, Object> current = extractRawScopeMap();
+        boolean[] hasAdvanced = { false };
+
+        List<Map<String, Object>> nextInclude = hasInclude
+            ? parseIncomingScopeEntries(body.get("include"), "include", hasAdvanced)
+            : normalizeExportedScopeRules(current.get("include"), false);
+        List<Map<String, Object>> nextExclude = hasExclude
+            ? parseIncomingScopeEntries(body.get("exclude"), "exclude", hasAdvanced)
+            : normalizeExportedScopeRules(current.get("exclude"), false);
+
+        for (Map<String, Object> r : nextInclude) {
+            if (!r.containsKey("prefix") && r.containsKey("host")) hasAdvanced[0] = true;
+        }
+        for (Map<String, Object> r : nextExclude) {
+            if (!r.containsKey("prefix") && r.containsKey("host")) hasAdvanced[0] = true;
+        }
+
+        boolean nextAdvanced = explicitAdvanced != null ? explicitAdvanced : hasAdvanced[0];
+        Map<String, Object> nextScope = new LinkedHashMap<>();
+        nextScope.put("advanced_mode", nextAdvanced);
+        nextScope.put("exclude", nextExclude);
+        nextScope.put("include", nextInclude);
+
+        api.burpSuite().importProjectOptionsFromJson(JsonCodec.stringify(Map.of("target", Map.of("scope", nextScope))));
+
+        Map<String, Object> live = readLiveScope();
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("updated", true);
+        res.putAll(live);
+        return res;
+    }
+
+    private static boolean looksLikeBambdaManifest(String text) {
+        boolean hasId = false, hasName = false, hasFn = false, hasLoc = false, hasSrc = false;
+        for (String line : text.split("\\r?\\n")) {
+            String trimmed = line.trim();
+            if (trimmed.startsWith("id:")) hasId = true;
+            else if (trimmed.startsWith("name:")) hasName = true;
+            else if (trimmed.startsWith("function:")) hasFn = true;
+            else if (trimmed.startsWith("location:")) hasLoc = true;
+            else if (trimmed.startsWith("source:")) hasSrc = true;
+        }
+        return hasId && hasName && hasFn && hasLoc && hasSrc;
+    }
+
+    private static String quoteYamlScalar(String val) {
+        return "\"" + val.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "").replace("\n", " ") + "\"";
+    }
+
+    private static String buildBambdaYamlDocument(
+        String rawScript,
+        String id,
+        String name,
+        String function,
+        String location
+    ) {
+        if (looksLikeBambdaManifest(rawScript)) {
+            return rawScript;
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("id: ").append(quoteYamlScalar(id)).append('\n');
+        sb.append("name: ").append(quoteYamlScalar(name)).append('\n');
+        sb.append("function: ").append(function.trim()).append('\n');
+        sb.append("location: ").append(location.trim()).append('\n');
+        sb.append("source: |+\n");
+        String[] lines = rawScript.split("\\r?\\n", -1);
+        for (String line : lines) {
+            sb.append("  ").append(line).append('\n');
+        }
+        return sb.toString();
     }
 }

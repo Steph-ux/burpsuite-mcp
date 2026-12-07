@@ -252,12 +252,19 @@ class BridgeHandler(HttpHandler):
         self.next_scan_id = 1
         self.collab_ctx = None
 
-    def _is_pro(self):
+    def _detect_edition(self):
         try:
             ver = list(self.callbacks.getBurpVersion())
-            return bool(ver and "pro" in str(ver[0]).lower())
+            edition = str(ver[0]) if len(ver) > 0 and ver[0] else "Burp Suite"
         except Exception:
-            return False
+            ver = []
+            edition = "Burp Suite"
+        is_pro = "professional" in edition.lower()
+        return edition, is_pro, ver
+
+    def _is_pro(self):
+        _, is_pro, _ = self._detect_edition()
+        return is_pro
 
     def _serialize_scan_issue(self, issue):
         u = issue.getUrl()
@@ -462,15 +469,23 @@ class BridgeHandler(HttpHandler):
             query = parse_qs(raw_query)
 
             if method == "GET" and path in ("/v0.1", "/v0.1/"):
-                self._send_json(exchange, 200, {"bridge": "burpsuite-mcp-community", "version": "0.2"})
+                edition, is_pro, _ = self._detect_edition()
+                self._send_json(exchange, 200, {
+                    "bridge": "burpsuite-mcp-jython",
+                    "version": "0.3.0",
+                    "edition": edition,
+                    "pro": is_pro,
+                })
                 return
 
             if method == "GET" and path in ("/v0.1/burp/version", "/burp/versions"):
-                ver = list(self.callbacks.getBurpVersion())
+                edition, is_pro, ver = self._detect_edition()
                 self._send_json(exchange, 200, {
-                    "edition": ver[0] if len(ver) > 0 else "Burp Suite",
+                    "edition": edition,
                     "version": ".".join(ver[1:]) if len(ver) > 1 else "unknown",
                     "bridge": True,
+                    "bridge_type": "jython",
+                    "pro": is_pro,
                 })
                 return
 
@@ -900,8 +915,8 @@ class BridgeHandler(HttpHandler):
             if method == "GET" and path == "/v0.1/extensions":
                 self._send_json(exchange, 200, [{
                     "id": "burp-mcp-bridge",
-                    "name": "BurpSuite MCP Community Bridge",
-                    "version": "0.2.0",
+                    "name": "BurpSuite MCP Bridge (Jython)",
+                    "version": "0.3.0",
                     "state": "enabled",
                 }])
                 return
@@ -909,8 +924,8 @@ class BridgeHandler(HttpHandler):
             if method == "GET" and path == "/v0.1/extensions/burp-mcp-bridge":
                 self._send_json(exchange, 200, {
                     "id": "burp-mcp-bridge",
-                    "name": "BurpSuite MCP Community Bridge",
-                    "version": "0.2.0",
+                    "name": "BurpSuite MCP Bridge (Jython)",
+                    "version": "0.3.0",
                     "state": "enabled",
                 })
                 return
@@ -932,7 +947,13 @@ class BridgeHandler(HttpHandler):
                 self.callbacks.unloadExtension()
                 return
 
-            self._send_json(exchange, 404, {"error": "Endpoint not supported by Community Bridge", "path": path})
+            if self._is_pro():
+                self._send_json(exchange, 404, {
+                    "error": "Endpoint not supported by Jython Bridge (load burpsuite-mcp-bridge.jar for full Montoya Pro support)",
+                    "path": path,
+                })
+            else:
+                self._send_json(exchange, 404, {"error": "Endpoint not supported by Community Bridge", "path": path})
         except Exception as exc:
             self._send_json(exchange, 500, {"error": str(exc), "trace": traceback.format_exc()})
 
@@ -941,8 +962,15 @@ class BurpExtender(IBurpExtender, IExtensionStateListener):
     def registerExtenderCallbacks(self, callbacks):
         self.callbacks = callbacks
         self.helpers = callbacks.getHelpers()
-        callbacks.setExtensionName("BurpSuite MCP Community Bridge")
+        callbacks.setExtensionName("BurpSuite MCP Bridge (Jython)")
         callbacks.registerExtensionStateListener(self)
+
+        try:
+            ver = list(callbacks.getBurpVersion())
+            edition = str(ver[0]) if len(ver) > 0 and ver[0] else "Burp Suite"
+        except Exception:
+            edition = "Burp Suite"
+        is_pro = "professional" in edition.lower()
 
         self.proxy_ctrl = ProxyController(callbacks, self.helpers)
         callbacks.registerProxyListener(self.proxy_ctrl)
@@ -955,8 +983,8 @@ class BurpExtender(IBurpExtender, IExtensionStateListener):
         self.server.setExecutor(Executors.newFixedThreadPool(4))
         self.server.start()
 
-        self.proxy_ctrl.log("[BurpSuite MCP Bridge v0.3] Listening on http://127.0.0.1:%d (api_key=%s)" % (
-            port, "configured" if api_key else "disabled"
+        self.proxy_ctrl.log("[BurpSuite MCP Bridge (Jython) v0.3.0] Listening on http://127.0.0.1:%d (edition=%s, pro=%s, api_key=%s)" % (
+            port, edition, is_pro, "configured" if api_key else "disabled"
         ))
 
     def extensionUnloaded(self):

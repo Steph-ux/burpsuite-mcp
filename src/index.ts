@@ -23,6 +23,7 @@ import {
 import { ApiKeyMode, BurpConfig, BurpEdition } from "./types/index.js";
 import { createBurpClient, BurpClient } from "./utils/burp-client.js";
 import { logger } from "./utils/logger.js";
+import { boundToolPayloadForTransport } from "./utils/validation.js";
 
 // ── Module imports ────────────────────────────────────────────────────────────
 import { PROXY_TOOLS } from "./modules/proxy.js";
@@ -191,14 +192,18 @@ function createMcpServer(burpClient: BurpClient): Server {
         };
       }
 
+      const wrapped = boundToolPayloadForTransport(result);
+      if (wrapped.truncated) {
+        logger.warn(
+          `Tool ${name} output truncated from ${wrapped.originalBytes} bytes to fit MCP transport limit`
+        );
+      }
+
       return {
         content: [
           {
             type: "text",
-            text:
-              typeof result === "string"
-                ? result
-                : JSON.stringify(result, null, 2),
+            text: wrapped.text,
           },
         ],
       };

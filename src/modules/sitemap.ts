@@ -10,6 +10,10 @@ import { BurpClient, getBurpClient } from "../utils/burp-client.js";
 import { logger } from "../utils/logger.js";
 import type { SiteMapNode, ScopeRule } from "../types/index.js";
 import {
+  assertPositiveInt,
+  assertValidHttpUrl,
+} from "../utils/validation.js";
+import {
   addLocalScopeUrl,
   clearLocalSiteMap,
   excludeLocalScopeUrl,
@@ -45,17 +49,42 @@ interface BurpSiteMapEntry {
 }
 
 interface BurpScopeConfig {
+  advanced_mode?: boolean;
   include?: BurpScopeEntry[];
   exclude?: BurpScopeEntry[];
+  included_count?: number;
+  excluded_count?: number;
 }
 
 interface BurpScopeEntry {
   enabled?: boolean;
+  include_subdomains?: boolean;
+  prefix?: string;
+  url?: string;
+  rule?: string;
   host?: string;
   path?: string;
   protocol?: string;
   port?: string;
   file?: string;
+}
+
+async function mergeScopeRule(
+  client: BurpClient,
+  listKey: "include" | "exclude",
+  url: string
+): Promise<BurpScopeConfig> {
+  const current = await client.get<BurpScopeConfig>("/v0.1/target/scope");
+  const include = [...(current?.include ?? [])];
+  const exclude = [...(current?.exclude ?? [])];
+  const targetList = listKey === "include" ? include : exclude;
+  const exists = targetList.some(
+    (entry) => (entry.url ?? entry.prefix ?? entry.rule) === url
+  );
+  if (!exists) {
+    targetList.push({ enabled: true, include_subdomains: false, prefix: url, url });
+  }
+  return client.put<BurpScopeConfig>("/v0.1/target/scope", { include, exclude });
 }
 
 // ── Helpers ──────────────────────────────────────────────────
@@ -310,24 +339,27 @@ export const SITEMAP_TOOLS = [
       required: ["url"],
     },
     handler: async (params: { url: string }, burpClient?: BurpClient) => {
+      const validUrl = assertValidHttpUrl(params.url, "url");
       const client = burpClient ?? getBurpClient();
       return client.withRestFallback(
         async () => {
-          await client.put("/v0.1/target/scope", { include: [{ url: params.url }] });
-          logger.info(`Scope: added ${params.url}`);
+          const updated = await mergeScopeRule(client, "include", validUrl);
+          logger.info(`Scope: added ${validUrl}`);
           return {
             mode: "burp-rest-api",
             success: true,
-            message: `URL added to scope: ${params.url}`,
+            included_count: updated.included_count ?? updated.include?.length,
+            excluded_count: updated.excluded_count ?? updated.exclude?.length,
+            message: `URL added to scope: ${validUrl}`,
           };
         },
         () => {
-          addLocalScopeUrl(params.url);
-          logger.info(`Scope (local): added ${params.url}`);
+          addLocalScopeUrl(validUrl);
+          logger.info(`Scope (local): added ${validUrl}`);
           return {
             mode: "community-local",
             success: true,
-            message: `URL added to local MCP scope: ${params.url}`,
+            message: `URL added to local MCP scope: ${validUrl}`,
           };
         }
       );
@@ -351,26 +383,27 @@ export const SITEMAP_TOOLS = [
       required: ["url"],
     },
     handler: async (params: { url: string }, burpClient?: BurpClient) => {
+      const validUrl = assertValidHttpUrl(params.url, "url");
       const client = burpClient ?? getBurpClient();
       return client.withRestFallback(
         async () => {
-          await client.put("/v0.1/target/scope", {
-            exclude: [{ url: params.url }],
-          });
-          logger.info(`Scope: excluded ${params.url}`);
+          const updated = await mergeScopeRule(client, "exclude", validUrl);
+          logger.info(`Scope: excluded ${validUrl}`);
           return {
             mode: "burp-rest-api",
             success: true,
-            message: `URL added to exclusion list: ${params.url}`,
+            included_count: updated.included_count ?? updated.include?.length,
+            excluded_count: updated.excluded_count ?? updated.exclude?.length,
+            message: `URL added to exclusion list: ${validUrl}`,
           };
         },
         () => {
-          excludeLocalScopeUrl(params.url);
-          logger.info(`Scope (local): excluded ${params.url}`);
+          excludeLocalScopeUrl(validUrl);
+          logger.info(`Scope (local): excluded ${validUrl}`);
           return {
             mode: "community-local",
             success: true,
-            message: `URL added to local MCP exclusion list: ${params.url}`,
+            message: `URL added to local MCP exclusion list: ${validUrl}`,
           };
         }
       );
@@ -403,32 +436,57 @@ export const SITEMAP_TOOLS = [
       params: { included: string[]; excluded: string[] },
       burpClient?: BurpClient
     ) => {
+      if (!Array.isArray(params.included) || !Array.isArray(params.excluded)) {
+        throw new Error("Invalid scope_set arguments: 'included' and 'excluded' must both be arrays.");
+      }
+      const validIncluded = params.included.map((u, i) =>
+        assertValidHttpUrl(u, `included[${i}]`)
+      );
+      const validExcluded = params.excluded.map((u, i) =>
+        assertValidHttpUrl(u, `excluded[${i}]`)
+      );
       const client = burpClient ?? getBurpClient();
       return client.withRestFallback(
         async () => {
           const body: BurpScopeConfig = {
-            include: params.included.map((url) => ({ enabled: true, url } as unknown as BurpScopeEntry)),
-            exclude: params.excluded.map((url) => ({ enabled: true, url } as unknown as BurpScopeEntry)),
+            include: validIncluded.map((url) => ({
+              enabled: true,
+              include_subdomains: false,
+              prefix: url,
+              url,
+            })),
+            exclude: validExcluded.map((url) => ({
+              enabled: true,
+              include_subdomains: false,
+              prefix: url,
+              url,
+            })),
           };
-          await client.put("/v0.1/target/scope", body);
+          const putRes = await client.put<BurpScopeConfig | undefined>("/v0.1/target/scope", body);
+          const verified =
+            putRes && Array.isArray(putRes.include) && Array.isArray(putRes.exclude)
+              ? putRes
+              : await client.get<BurpScopeConfig>("/v0.1/target/scope").catch(() => undefined);
+          const includedCount = verified?.included_count ?? verified?.include?.length ?? validIncluded.length;
+          const excludedCount = verified?.excluded_count ?? verified?.exclude?.length ?? validExcluded.length;
           logger.info(
-            `Scope replaced: ${params.included.length} included, ${params.excluded.length} excluded`
+            `Scope replaced: ${includedCount} included, ${excludedCount} excluded`
           );
           return {
             mode: "burp-rest-api",
             success: true,
-            included_count: params.included.length,
-            excluded_count: params.excluded.length,
+            included_count: includedCount,
+            excluded_count: excludedCount,
             message: "Scope replaced successfully.",
           };
         },
         () => {
-          setLocalScope(params.included, params.excluded);
+          setLocalScope(validIncluded, validExcluded);
           return {
             mode: "community-local",
             success: true,
-            included_count: params.included.length,
-            excluded_count: params.excluded.length,
+            included_count: validIncluded.length,
+            excluded_count: validExcluded.length,
             message: "Local MCP scope replaced successfully.",
           };
         }
@@ -501,7 +559,7 @@ export const SITEMAP_TOOLS = [
       burpClient?: BurpClient
     ) => {
       const client = burpClient ?? getBurpClient();
-      const limit = params.limit ?? 200;
+      const limit = assertPositiveInt(params.limit, "limit", 200);
 
       const { mode, entries: data } = await fetchSiteMapEntries(client, params.host);
 

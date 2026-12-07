@@ -11,6 +11,11 @@ import {
   getLocalPassiveIssues,
   PASSIVE_ISSUE_DEFINITIONS,
 } from "../utils/local-store.js";
+import {
+  assertNonNegativeInt,
+  assertPositiveInt,
+  assertValidHttpUrl,
+} from "../utils/validation.js";
 
 function communityActiveScannerNotice(toolName: string) {
   return {
@@ -203,18 +208,75 @@ export async function fetchBridgeScannerIssues(
 
 // ─── Tool definitions ─────────────────────────────────────────────────────────
 
+const VALID_SCAN_MODES = ["crawl_and_audit", "active_audit", "passive_audit", "crawl"] as const;
+
+interface CapturedRequestInput {
+  url?: string;
+  request: string;
+  response?: string;
+}
+
+function validateStringArray(val: unknown, fieldName: string): string[] {
+  if (!Array.isArray(val)) {
+    throw new Error(`Invalid ${fieldName}: expected an array of strings.`);
+  }
+  return val.map((item, idx) => {
+    if (typeof item !== "string" || !item.trim()) {
+      throw new Error(`Invalid ${fieldName}[${idx}]: must be a non-empty string.`);
+    }
+    return item.trim();
+  });
+}
+
+function validateCapturedRequests(val: unknown): Array<{ url?: string; request: string; response?: string }> {
+  if (!Array.isArray(val)) {
+    throw new Error("Invalid captured_requests: expected an array of request/response objects.");
+  }
+  return val.map((item, idx) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error(`Invalid captured_requests[${idx}]: expected an object.`);
+    }
+    const obj = item as CapturedRequestInput;
+    if (typeof obj.request !== "string" || !obj.request.trim()) {
+      throw new Error(`Invalid captured_requests[${idx}].request: must be a non-empty HTTP request string.`);
+    }
+    if (obj.response !== undefined && typeof obj.response !== "string") {
+      throw new Error(`Invalid captured_requests[${idx}].response: expected a string.`);
+    }
+    const validUrl = obj.url !== undefined ? assertValidHttpUrl(obj.url, `captured_requests[${idx}].url`) : undefined;
+    return {
+      ...(validUrl ? { url: validUrl } : {}),
+      request: obj.request,
+      ...(obj.response !== undefined ? { response: obj.response } : {}),
+    };
+  });
+}
+
 const startScan: McpTool = {
   name: "start_scan",
   description:
-    "Launch an active scan against one or more URLs using BurpSuite Pro. " +
-    "Returns the task_id that can be used to monitor or stop the scan.",
+    "Launch an active, crawl_and_audit, crawl, or passive_audit scan using BurpSuite Pro. " +
+    "Provide non-empty 'urls' and/or 'captured_requests'. Returns the task_id used to monitor or stop the scan.",
   inputSchema: {
     type: "object",
     properties: {
       urls: {
         type: "array",
         items: { type: "string" },
-        description: "List of URLs to scan.",
+        description: "List of seed URLs to scan (optional if captured_requests is provided).",
+      },
+      captured_requests: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            url: { type: "string", description: "Target URL associated with the request." },
+            request: { type: "string", description: "Raw HTTP request (plain text or base64)." },
+            response: { type: "string", description: "Optional raw HTTP response (plain text or base64)." },
+          },
+          required: ["request"],
+        },
+        description: "Optional pre-captured request/response pairs for passive_audit / targeted scanning.",
       },
       scan_configurations: {
         type: "array",
@@ -229,35 +291,95 @@ const startScan: McpTool = {
       },
       scan_mode: {
         type: "string",
-        enum: ["crawl_and_audit", "active_audit", "passive_audit"],
+        enum: ["crawl_and_audit", "active_audit", "passive_audit", "crawl"],
         description: "Scan mode for the Pro Montoya bridge (default: crawl_and_audit).",
       },
       scope_included: {
         type: "array",
         items: { type: "string" },
-        description: "URL prefixes or regexes explicitly included in scope.",
+        description: "URL prefixes or regexes included for this scan task.",
       },
       scope_excluded: {
         type: "array",
         items: { type: "string" },
-        description: "URL prefixes or regexes explicitly excluded from scope.",
+        description: "URL prefixes excluded for this scan task.",
+      },
+      apply_scope: {
+        type: "boolean",
+        default: false,
+        description:
+          "If true, also add scope_included / scope_excluded rules to Burp's persistent project target scope (default: false; keeps persistent Burp scope untouched).",
       },
     },
-    required: ["urls"],
+    required: [],
   },
   async handler(args, burpClient) {
-    const urls = args.urls as string[];
-    const scan_configurations = (args.scan_configurations as Array<{ name: string }>) ?? [];
+    const urls =
+      args.urls !== undefined
+        ? (Array.isArray(args.urls)
+            ? args.urls.map((u, i) => assertValidHttpUrl(u, `urls[${i}]`))
+            : (() => {
+                throw new Error("Invalid urls: expected an array of http:// or https:// URLs.");
+              })())
+        : [];
+    const capturedRequests =
+      args.captured_requests !== undefined ? validateCapturedRequests(args.captured_requests) : [];
+
+    if (urls.length === 0 && capturedRequests.length === 0) {
+      throw new Error(
+        "Invalid start_scan arguments: provide at least one non-empty 'urls' or 'captured_requests' entry."
+      );
+    }
+
+    let scan_configurations: Array<{ name: string }> = [];
+    if (args.scan_configurations !== undefined) {
+      if (!Array.isArray(args.scan_configurations)) {
+        throw new Error("Invalid scan_configurations: expected an array.");
+      }
+      scan_configurations = args.scan_configurations.map((cfg, i) => {
+        if (!cfg || typeof cfg !== "object" || typeof (cfg as { name?: unknown }).name !== "string" || !(cfg as { name: string }).name.trim()) {
+          throw new Error(`Invalid scan_configurations[${i}]: requires non-empty string 'name'.`);
+        }
+        return { name: (cfg as { name: string }).name.trim() };
+      });
+    }
+
     const scan_mode = args.scan_mode as string | undefined;
-    const scope_included = (args.scope_included as string[]) ?? urls;
-    const scope_excluded = (args.scope_excluded as string[]) ?? [];
+    if (
+      scan_mode !== undefined &&
+      !VALID_SCAN_MODES.includes(scan_mode as (typeof VALID_SCAN_MODES)[number])
+    ) {
+      throw new Error(
+        `Invalid scan_mode ("${String(scan_mode)}"): expected one of ${VALID_SCAN_MODES.join(", ")}.`
+      );
+    }
+
+    if (args.apply_scope !== undefined && typeof args.apply_scope !== "boolean") {
+      throw new Error(`Invalid apply_scope (${String(args.apply_scope)}): must be a boolean.`);
+    }
+    const applyScope = args.apply_scope === true;
+
+    const scope_included =
+      args.scope_included !== undefined
+        ? validateStringArray(args.scope_included, "scope_included")
+        : urls;
+    const scope_excluded =
+      args.scope_excluded !== undefined
+        ? validateStringArray(args.scope_excluded, "scope_excluded")
+        : [];
 
     const payload: Record<string, unknown> = {
-      urls,
-      scope: {
-        include: scope_included.map((p) => ({ rule: p })),
-        exclude: scope_excluded.map((p) => ({ rule: p })),
-      },
+      apply_scope: applyScope,
+      ...(urls.length > 0 ? { urls } : {}),
+      ...(capturedRequests.length > 0 ? { captured_requests: capturedRequests } : {}),
+      ...(scope_included.length > 0 || scope_excluded.length > 0
+        ? {
+            scope: {
+              include: scope_included.map((p) => ({ rule: p })),
+              exclude: scope_excluded.map((p) => ({ rule: p })),
+            },
+          }
+        : {}),
     };
 
     if (scan_configurations.length > 0) {
@@ -290,7 +412,10 @@ const startScan: McpTool = {
 
 const getScanStatus: McpTool = {
   name: "get_scan_status",
-  description: "Get the current status and progress of a BurpSuite scan by its task_id.",
+  description:
+    "Get the current status and compact progress of a BurpSuite scan by its task_id. " +
+    "Full vulnerability details/remediation are fetched via paginated `get_scan_issues`. " +
+    "For Montoya tasks: progress_source='audit' has crawl_requests_made:0; progress_source='sitemap-delta' has crawl_requests_made:null (track new_urls_seen/sitemap_delta).",
   inputSchema: {
     type: "object",
     properties: {
@@ -304,7 +429,7 @@ const getScanStatus: McpTool = {
   async handler(args, burpClient) {
     const { task_id } = args as { task_id: string };
     return burpClient.withRestFallback(
-      () => burpClient.get(`/v0.1/scan/${task_id}`),
+      () => burpClient.get(`/v0.1/scan/${encodeURIComponent(task_id)}`),
       () => communityActiveScannerNotice("get_scan_status")
     );
   },
@@ -315,8 +440,8 @@ const getScanStatus: McpTool = {
 const getScanIssues: McpTool = {
   name: "get_scan_issues",
   description:
-    "Retrieve all vulnerability issues found by a specific scan. " +
-    "Returns a list of ScanIssue objects with name, severity, confidence, host, path, description and remediation.",
+    "Retrieve paginated vulnerability issues found by a specific scan (`limit`, `offset`, optional `include_descriptions`). " +
+    "Falls back to target-origin siteMap().issues() in Montoya Bridge mode when Audit.issues() is unsupported, surfacing warnings when applicable.",
   inputSchema: {
     type: "object",
     properties: {
@@ -324,30 +449,122 @@ const getScanIssues: McpTool = {
         type: "string",
         description: "The scan task ID returned by start_scan.",
       },
+      limit: {
+        type: "number",
+        default: 50,
+        description: "Maximum number of issues to return per page (default: 50).",
+      },
+      offset: {
+        type: "number",
+        default: 0,
+        description: "Zero-based pagination offset into task issues (default: 0).",
+      },
+      include_descriptions: {
+        type: "boolean",
+        default: true,
+        description: "Include issue detail/description/remediation text (default: true). Set false for compact listing.",
+      },
     },
     required: ["task_id"],
   },
   async handler(args, burpClient) {
     const { task_id } = args as { task_id: string };
+    const limit = assertPositiveInt(args.limit, "limit", 50);
+    const offset = assertNonNegativeInt(args.offset, "offset", 0);
+    if (args.include_descriptions !== undefined && typeof args.include_descriptions !== "boolean") {
+      throw new Error(`Invalid include_descriptions (${String(args.include_descriptions)}): must be a boolean.`);
+    }
+    const includeDescriptions = args.include_descriptions !== false;
+
     return burpClient.withRestFallback(
       async () => {
-        const response = await burpClient.get<Record<string, unknown>>(`/v0.1/scan/${task_id}`);
-        const rawIssues: Record<string, unknown>[] = Array.isArray((response as Record<string,unknown>)?.issue_events)
-          ? ((response as Record<string,unknown>).issue_events as Record<string,unknown>[]).map(
+        let response: Record<string, unknown>;
+        let serverPaged = false;
+        try {
+          response = await burpClient.get<Record<string, unknown>>(
+            `/v0.1/scan/${encodeURIComponent(task_id)}/issues`,
+            {
+              params: {
+                limit,
+                offset,
+                include_descriptions: includeDescriptions,
+              },
+            }
+          );
+          serverPaged = true;
+        } catch (err) {
+          if (BurpClient.isConnectionError(err) || BurpClient.isCommunityBridgeUnsupported(err)) {
+            throw err;
+          }
+          if (!(err instanceof Error && /^BurpClient \[404\]/.test(err.message))) {
+            throw err;
+          }
+          response = await burpClient.get<Record<string, unknown>>(
+            `/v0.1/scan/${encodeURIComponent(task_id)}?full=1`
+          );
+        }
+
+        const rawIssues: Record<string, unknown>[] = Array.isArray(response?.issues)
+          ? (response.issues as Record<string, unknown>[])
+          : Array.isArray(response?.issue_events)
+          ? (response.issue_events as Record<string, unknown>[]).map(
               (evt: Record<string, unknown>) =>
                 (evt.issue as Record<string, unknown>) ?? evt,
             )
-          : Array.isArray((response as Record<string,unknown>)?.issues)
-          ? (response as Record<string,unknown>).issues as Record<string,unknown>[]
           : [];
 
-        const issues: ScanIssue[] = rawIssues.map(normaliseIssue);
-        return { mode: "burp-rest-api", task_id, count: issues.length, issues };
+        const normalizedAll: ScanIssue[] = rawIssues.map((raw) => {
+          const item = normaliseIssue(raw);
+          if (!includeDescriptions) {
+            return { ...item, description: "", remediation: "" };
+          }
+          return item;
+        });
+
+        const paged = serverPaged
+          ? normalizedAll
+          : normalizedAll.slice(offset, offset + limit);
+        const totalAvailable =
+          serverPaged && typeof response?.total_available === "number"
+            ? (response.total_available as number)
+            : normalizedAll.length;
+        const truncated =
+          serverPaged && typeof response?.truncated === "boolean"
+            ? (response.truncated as boolean)
+            : offset + paged.length < totalAvailable;
+
+        return {
+          mode: "burp-rest-api",
+          task_id,
+          total_available: totalAvailable,
+          count: paged.length,
+          returned: paged.length,
+          offset,
+          limit,
+          truncated,
+          issues: paged,
+          ...(typeof response?.issues_source === "string"
+            ? { issues_source: response.issues_source }
+            : {}),
+          ...(Array.isArray(response?.warnings) && response.warnings.length > 0
+            ? { warnings: response.warnings }
+            : {}),
+        };
       },
-      () => ({
-        ...communityActiveScannerNotice("get_scan_issues"),
-        passive_issues: getLocalPassiveIssues(),
-      })
+      () => {
+        const all = getLocalPassiveIssues();
+        const paged = all.slice(offset, offset + limit);
+        return {
+          ...communityActiveScannerNotice("get_scan_issues"),
+          total_available: all.length,
+          count: paged.length,
+          returned: paged.length,
+          offset,
+          limit,
+          truncated: offset + paged.length < all.length,
+          passive_issues: paged,
+        };
+      }
     );
   },
 };
@@ -383,17 +600,27 @@ const stopScan: McpTool = {
 
 const listScans: McpTool = {
   name: "list_scans",
-  description: "List all active and completed scans managed by BurpSuite Pro.",
+  description:
+    "List all active and completed scans managed by BurpSuite Pro ({mode, count, items}). " +
+    "Note: crawl_requests_made is 0 for audit-only tasks (progress_source='audit') and null for sitemap-delta crawls when Montoya Crawl.requestCount() is 0.",
   inputSchema: {
     type: "object",
     properties: {},
   },
   async handler(_args, burpClient) {
     return burpClient.withRestFallback(
-      () => burpClient.get("/v0.1/scan"),
+      async () => {
+        const raw = await burpClient.get<unknown>("/v0.1/scan");
+        const items = Array.isArray(raw)
+          ? raw
+          : ((raw as Record<string, unknown>)?.items as unknown[]) ?? [];
+        return { mode: "burp-rest-api", count: items.length, items };
+      },
       () => ({
         mode: "community-no-active-scanner",
+        count: 0,
         scans: [],
+        items: [],
         message: "No active scans (BurpSuite Pro REST API not reachable).",
       })
     );
@@ -426,61 +653,49 @@ const startPassiveScan: McpTool = {
     required: ["url", "request", "response"],
   },
   async handler(args, burpClient) {
-    const { url, request, response } = args as {
-      url: string;
-      request: string;
-      response: string;
-    };
+    const validUrl = assertValidHttpUrl(args.url, "url");
+    if (typeof args.request !== "string" || !args.request.trim()) {
+      throw new Error("Invalid request: must be a non-empty HTTP request string.");
+    }
+    if (typeof args.response !== "string" || !args.response.trim()) {
+      throw new Error("Invalid response: must be a non-empty HTTP response string.");
+    }
+    const request = args.request;
+    const response = args.response;
 
-    // Burp passive scan endpoint: POST /v0.1/scan (with scan_configurations pointing to passive)
-    // or via the audit queue. We use the documented approach for passive scanning.
     const payload = {
-      urls: [url],
+      urls: [validUrl],
+      scan_mode: "passive_audit",
+      apply_scope: false,
       scan_configurations: [{ name: "Crawl limit - 10 requests" }],
-      scope: { include: [{ rule: url }], exclude: [] },
-      // Attach the request/response as a captured item if the API supports it.
+      scope: { include: [{ rule: validUrl }], exclude: [] },
       captured_requests: [
         {
           request: Buffer.from(request).toString("base64"),
           response: Buffer.from(response).toString("base64"),
-          url,
+          url: validUrl,
         },
       ],
     };
 
     return burpClient.withRestFallback(
       async () => {
-        try {
-          const res = await burpClient.postRaw<Record<string,unknown>>("/v0.1/scan", payload);
-          const location: string = (res.headers?.location as string) ?? "";
-          const task_id = location.split("/").pop() ?? (res.data as Record<string,unknown>)?.task_id ?? "";
-          return { mode: "burp-rest-api", task_id, message: "Passive scan started.", url };
-        } catch (err) {
-          if (BurpClient.isConnectionError(err)) throw err;
-          // Fallback: add item to proxy history for passive audit
-          const auditRes = await burpClient.post("/v0.1/proxy/history", {
-            request: Buffer.from(request).toString("base64"),
-            response: Buffer.from(response).toString("base64"),
-            url,
-          });
-          return {
-            mode: "burp-rest-api",
-            message: "Item submitted for passive analysis via proxy history.",
-            data: auditRes,
-          };
-        }
+        const res = await burpClient.postRaw<Record<string, unknown>>("/v0.1/scan", payload);
+        const location: string = (res.headers?.location as string) ?? "";
+        const task_id = location.split("/").pop() ?? (res.data as Record<string, unknown>)?.task_id ?? "";
+        return { mode: "burp-rest-api", task_id, message: "Passive scan started.", url: validUrl };
       },
       () => {
         const parsed = parseHttpResponseText(response);
         const issues = analyzePassiveExchange({
-          url,
+          url: validUrl,
           statusCode: parsed.statusCode,
           responseHeaders: parsed.headers,
           responseBody: parsed.body,
         });
         return {
           mode: "community-local-passive",
-          url,
+          url: validUrl,
           issues_found: issues.length,
           issues,
         };
@@ -549,19 +764,28 @@ const getAllIssues: McpTool = {
 const getIssueDefinitions: McpTool = {
   name: "get_issue_definitions",
   description:
-    "Retrieve the master list of all vulnerability type definitions known to BurpSuite, " +
-    "including their names, descriptions, severities and remediation guidance.",
+    "Retrieve the list of vulnerability type definitions known to BurpSuite ({mode, count, items}), " +
+    "including their names, descriptions, typical severities and remediation guidance.",
   inputSchema: {
     type: "object",
     properties: {},
   },
   async handler(_args, burpClient) {
     return burpClient.withRestFallback(
-      async () => (await fetchIssueDefinitionsMap(burpClient)).raw,
+      async () => {
+        const raw = (await fetchIssueDefinitionsMap(burpClient)).raw;
+        const items = Array.isArray(raw)
+          ? raw
+          : ((raw as Record<string, unknown>)?.issue_definitions as unknown[]) ??
+            ((raw as Record<string, unknown>)?.items as unknown[]) ??
+            [];
+        return { mode: "burp-rest-api", count: items.length, items };
+      },
       () => ({
         mode: "community-local-passive",
         count: PASSIVE_ISSUE_DEFINITIONS.length,
         issue_definitions: PASSIVE_ISSUE_DEFINITIONS,
+        items: PASSIVE_ISSUE_DEFINITIONS,
       })
     );
   },

@@ -26,8 +26,9 @@ interface BurpScanStatus {
   scan_status?: string;
   status_message?: string;
   completion_observable?: boolean;
-  crawl_requests_made?: number;
+  crawl_requests_made?: number | null;
   native_crawl_requests_made?: number | null;
+  new_urls_seen?: number;
   sitemap_delta?: number;
   crawl_requests_queued?: number;
   urls_discovered?: number;
@@ -45,9 +46,13 @@ interface BurpScanListItem {
   scan_status?: string;
   status_message?: string;
   completion_observable?: boolean;
-  crawl_requests_made?: number;
+  crawl_requests_made?: number | null;
+  native_crawl_requests_made?: number | null;
+  new_urls_seen?: number;
   sitemap_delta?: number;
   urls_discovered?: number;
+  target_sitemap_urls?: number;
+  progress_source?: string;
   urls?: string[];
   createdAt?: string;
 }
@@ -282,10 +287,32 @@ const spiderStartCrawl = {
 
 // ── Tool: spider_get_crawl_status ────────────────────────────
 
+/** Extract optional telemetry fields emitted by Montoya Bridge or native REST scan endpoints. */
+function extractCrawlTelemetry(src: BurpScanStatus | BurpScanListItem | undefined) {
+  if (!src) return {};
+  return {
+    ...(src.new_urls_seen !== undefined ? { new_urls_seen: src.new_urls_seen } : {}),
+    ...(src.sitemap_delta !== undefined ? { sitemap_delta: src.sitemap_delta } : {}),
+    ...(src.native_crawl_requests_made !== undefined
+      ? { native_crawl_requests_made: src.native_crawl_requests_made }
+      : {}),
+    ...(src.target_sitemap_urls !== undefined
+      ? { target_sitemap_urls: src.target_sitemap_urls }
+      : {}),
+    ...(src.progress_source !== undefined ? { progress_source: src.progress_source } : {}),
+    ...(src.completion_observable !== undefined
+      ? { completion_observable: src.completion_observable }
+      : {}),
+    ...(src.status_message !== undefined ? { status_message: src.status_message } : {}),
+  };
+}
+
 const spiderGetCrawlStatus = {
   name: "spider_get_crawl_status",
   description:
-    "Get the current status of a crawl task, including request counts and URLs discovered.",
+    "Get the current status of a crawl task. In Montoya Bridge mode, Montoya does not expose completion " +
+    "or a reliable request count, so crawl_requests_made may be null while progress is tracked via new_urls_seen " +
+    "and sitemap_delta (newly observed target-origin sitemap entries since start, which remain 0 when re-crawling already-mapped URLs).",
   inputSchema: {
     type: "object",
     properties: {
@@ -323,10 +350,16 @@ const spiderGetCrawlStatus = {
         );
 
         const status = data?.scan_status ?? data?.status ?? "unknown";
-        const crawl_requests_made = data?.crawl_requests_made ?? 0;
+        const crawl_requests_made =
+          data?.crawl_requests_made !== undefined
+            ? data.crawl_requests_made
+            : data?.progress_source === "sitemap-delta"
+              ? null
+              : 0;
         const crawl_requests_queued = data?.crawl_requests_queued ?? 0;
 
         const urls_discovered =
+          data?.new_urls_seen ??
           data?.urls_discovered ??
           (Array.isArray(data?.audit_items) ? data.audit_items!.length : 0);
 
@@ -337,18 +370,7 @@ const spiderGetCrawlStatus = {
           crawl_requests_made,
           crawl_requests_queued,
           urls_discovered,
-          ...(data?.sitemap_delta !== undefined ? { sitemap_delta: data.sitemap_delta } : {}),
-          ...(data?.native_crawl_requests_made !== undefined
-            ? { native_crawl_requests_made: data.native_crawl_requests_made }
-            : {}),
-          ...(data?.target_sitemap_urls !== undefined
-            ? { target_sitemap_urls: data.target_sitemap_urls }
-            : {}),
-          ...(data?.progress_source !== undefined ? { progress_source: data.progress_source } : {}),
-          ...(data?.completion_observable !== undefined
-            ? { completion_observable: data.completion_observable }
-            : {}),
-          ...(data?.status_message !== undefined ? { status_message: data.status_message } : {}),
+          ...extractCrawlTelemetry(data),
           ...(Array.isArray(data?.warnings) && data.warnings.length > 0
             ? { warnings: data.warnings }
             : {}),
@@ -375,22 +397,37 @@ const spiderGetCrawlStatus = {
 
 // ── Tool: spider_get_discovered_urls ────────────────────────
 
+/** Extract normalized scheme://host:port origin from a URL string. */
+function getUrlOrigin(rawUrl: string): string | null {
+  try {
+    const u = new URL(rawUrl);
+    if (!u.hostname) return null;
+    const proto = u.protocol.replace(":", "").toLowerCase();
+    const port = u.port || (proto === "https" ? "443" : "80");
+    return `${proto}://${u.hostname.toLowerCase()}:${port}`;
+  } catch {
+    return null;
+  }
+}
+
 const spiderGetDiscoveredUrls = {
   name: "spider_get_discovered_urls",
   description:
-    "Return every URL discovered by Burp's crawler by reading the target sitemap. Optionally filter by task_id (used to restrict by the seed hosts).",
+    "Return unique URLs discovered by Burp's crawler filtered strictly to the seed origin(s) of task_id.",
   inputSchema: {
     type: "object",
     properties: {
       task_id: {
         type: "string",
-        description:
-          "Task ID returned by spider_start_crawl (used as a hint; actual data comes from the sitemap)",
+        description: "Task ID returned by spider_start_crawl",
       },
     },
     required: ["task_id"],
   },
   handler: async (params: { task_id: string }, burpClient?: BurpClient) => {
+    if (typeof params.task_id !== "string" || !params.task_id.trim()) {
+      throw new Error("Invalid task_id: must be a non-empty string.");
+    }
     const client = burpClient ?? getBurpClient();
 
     const local = getLocalCrawl(params.task_id);
@@ -403,20 +440,57 @@ const spiderGetDiscoveredUrls = {
       };
     }
 
-    const { mode, nodes } = await fetchSiteMapNodes(client);
+    return client.withRestFallback(
+      async () => {
+        const task = await client.get<{
+          urls?: string[];
+          target_urls?: string[];
+          discovered_urls?: string[];
+        }>(`/v0.1/scan/${encodeURIComponent(params.task_id)}`);
 
-    const urls = nodes
-      .filter((n) => n.host)
-      .map(nodeToUrl)
-      .filter(Boolean);
+        const seedOrigins = new Set(
+          (task?.urls ?? [])
+            .map(getUrlOrigin)
+            .filter((o): o is string => Boolean(o))
+        );
 
-    const unique = [...new Set(urls)];
+        const { mode, nodes } = await fetchSiteMapNodes(client);
+        const sitemapUrls = nodes
+          .filter((n) => n.host)
+          .map(nodeToUrl)
+          .filter((u) => {
+            if (!u) return false;
+            if (seedOrigins.size === 0) return false;
+            const origin = getUrlOrigin(u);
+            return origin !== null && seedOrigins.has(origin);
+          });
 
-    logger.info(
-      `spider_get_discovered_urls: ${unique.length} unique URLs in sitemap (task ${params.task_id})`
+        const unique = [
+          ...new Set([
+            ...sitemapUrls,
+            ...(Array.isArray(task?.target_urls) ? task.target_urls : []),
+          ]),
+        ];
+
+        logger.info(
+          `spider_get_discovered_urls: ${unique.length} unique URLs for task ${params.task_id}`
+        );
+
+        return {
+          mode,
+          task_id: params.task_id,
+          seed_origins: Array.from(seedOrigins),
+          count: unique.length,
+          urls: unique,
+          ...(Array.isArray(task?.discovered_urls)
+            ? { new_urls_seen: task.discovered_urls }
+            : {}),
+        };
+      },
+      () => {
+        throw new Error(`Crawl task not found: ${params.task_id}`);
+      }
     );
-
-    return { mode, task_id: params.task_id, count: unique.length, urls: unique };
   },
 };
 
@@ -473,7 +547,8 @@ const spiderStopCrawl = {
 const spiderListCrawls = {
   name: "spider_list_crawls",
   description:
-    "List all crawl tasks (active and finished) known to Burp Suite.",
+    "List all crawl and scan tasks known to Burp Suite, including Montoya new_urls_seen, sitemap_delta, kind, and progress_source " +
+    "(crawl_requests_made is 0 for audit-only tasks and null for sitemap-delta crawls when Montoya Crawl.requestCount() is 0).",
   inputSchema: {
     type: "object",
     properties: {},
@@ -483,9 +558,12 @@ const spiderListCrawls = {
     const client = burpClient ?? getBurpClient();
     const localList = listLocalCrawls().map((c) => ({
       task_id: c.task_id,
+      kind: "crawl",
       status: c.status,
       urls: c.urls,
       urls_discovered: c.urls_discovered.length,
+      crawl_requests_made: c.crawl_requests_made,
+      progress_source: "community-local-spider",
       created_at: c.created_at,
       mode: "community-local-spider",
     }));
@@ -497,17 +575,18 @@ const spiderListCrawls = {
 
         const crawls = list.map((item) => ({
           task_id: String(item.id ?? item.task_id ?? ""),
+          ...(typeof (item as Record<string, unknown>).kind === "string"
+            ? { kind: (item as Record<string, unknown>).kind }
+            : {}),
           status: item.scan_status ?? item.status ?? "unknown",
           urls: item.urls ?? [],
           created_at: item.createdAt ?? null,
           mode: "burp-rest-api",
           ...(item.crawl_requests_made !== undefined ? { crawl_requests_made: item.crawl_requests_made } : {}),
-          ...(item.sitemap_delta !== undefined ? { sitemap_delta: item.sitemap_delta } : {}),
-          ...(item.urls_discovered !== undefined ? { urls_discovered: item.urls_discovered } : {}),
-          ...(item.completion_observable !== undefined
-            ? { completion_observable: item.completion_observable }
+          ...(item.urls_discovered !== undefined || item.new_urls_seen !== undefined
+            ? { urls_discovered: item.new_urls_seen ?? item.urls_discovered }
             : {}),
-          ...(item.status_message !== undefined ? { status_message: item.status_message } : {}),
+          ...extractCrawlTelemetry(item),
         }));
 
         const all = [...crawls, ...localList];
