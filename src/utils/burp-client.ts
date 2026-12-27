@@ -1,20 +1,59 @@
 import axios, { AxiosInstance, AxiosRequestConfig, AxiosResponse } from "axios";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { ApiKeyMode, BurpConfig, BurpEdition } from "../types/index.js";
 import { logger } from "./logger.js";
 
+const execFileAsync = promisify(execFile);
 const REST_AVAILABILITY_TTL_MS = 5_000;
+const AUTO_START_COOLDOWN_MS = 15_000;
+
+export interface EnsureReadyOptions {
+  projectFile?: string;
+  headless?: boolean;
+  cleanupStuck?: boolean;
+  timeoutMs?: number;
+  noLaunch?: boolean;
+  isAuto?: boolean;
+}
+
+export interface EnsureReadyResult {
+  ok: boolean;
+  action: string;
+  proxy_ready?: boolean;
+  bridge_ready?: boolean;
+  rest_api_reachable?: boolean;
+  edition?: string | null;
+  version?: string | null;
+  bridge?: boolean;
+  bridge_type?: string | null;
+  pro?: boolean | null;
+  pid?: number | null;
+  display?: string | null;
+  headless?: boolean;
+  project_file?: string;
+  elapsed_ms?: number;
+  error?: string;
+  [key: string]: unknown;
+}
 
 export class BurpClient {
   private http: AxiosInstance;
   private config: BurpConfig;
   private resolvedKeyMode: Exclude<ApiKeyMode, "auto"> | null = null;
   private restAvailabilityCache: { available: boolean; checkedAt: number } | null = null;
+  private ensureReadyInFlight: Promise<EnsureReadyResult> | null = null;
+  private lastAutoStartFailureAt = 0;
 
   constructor(config: BurpConfig) {
     this.config = {
       ...config,
       apiKeyMode: config.apiKeyMode ?? "auto",
       edition: config.edition ?? "auto",
+      autoStart: config.autoStart ?? false,
+      readyCmd: config.readyCmd ?? "burpsuite-pro-ready",
+      startTimeoutMs: config.startTimeoutMs ?? 120_000,
+      headless: config.headless ?? false,
     };
 
     this.http = axios.create({
@@ -220,8 +259,97 @@ export class BurpClient {
     return false;
   }
 
+  private canAutoStartNow(): boolean {
+    if (!this.config.autoStart) return false;
+    return Date.now() - this.lastAutoStartFailureAt >= AUTO_START_COOLDOWN_MS;
+  }
+
+  /**
+   * Ensure Burp Suite + proxy + REST/Montoya bridge are running and ready.
+   * Serializes concurrent calls through a single in-flight promise.
+   */
+  async ensureReady(options: EnsureReadyOptions = {}): Promise<EnsureReadyResult> {
+    if (this.ensureReadyInFlight) {
+      return this.ensureReadyInFlight;
+    }
+
+    const runner = async (): Promise<EnsureReadyResult> => {
+      const cmd = (this.config.readyCmd ?? "burpsuite-pro-ready").trim() || "burpsuite-pro-ready";
+      const timeoutMs = options.timeoutMs ?? this.config.startTimeoutMs ?? 120_000;
+      const timeoutSec = Math.max(5, Math.ceil(timeoutMs / 1000));
+      const argv: string[] = [
+        "--json",
+        "--host", this.config.host,
+        "--proxy-port", String(this.config.port),
+        "--api-port", String(this.config.apiPort),
+        "--timeout", String(timeoutSec),
+      ];
+      const projectFile = options.projectFile ?? this.config.projectFile;
+      if (projectFile) argv.push("--project-file", projectFile);
+      if (options.headless ?? this.config.headless) argv.push("--headless");
+      if (options.cleanupStuck) argv.push("--cleanup-stuck");
+      if (options.noLaunch) argv.push("--no-launch");
+
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      if (this.config.apiKey) {
+        env.BURP_API_KEY = this.config.apiKey;
+      }
+
+      logger.info(`Ensuring Burp readiness via ${cmd} (timeout=${timeoutSec}s, auto=${Boolean(options.isAuto)})`);
+      try {
+        const { stdout } = await execFileAsync(cmd, argv, {
+          env,
+          timeout: timeoutMs + 15_000,
+          maxBuffer: 2 * 1024 * 1024,
+        });
+        const parsed = JSON.parse(stdout.trim() || "{}") as EnsureReadyResult;
+        this.restAvailabilityCache = parsed.ok
+          ? { available: true, checkedAt: Date.now() }
+          : null;
+        if (!parsed.ok && options.isAuto) {
+          this.lastAutoStartFailureAt = Date.now();
+        } else if (parsed.ok) {
+          this.lastAutoStartFailureAt = 0;
+        }
+        return parsed;
+      } catch (err: unknown) {
+        const execErr = err as Error & { stdout?: string; stderr?: string; code?: string | number };
+        const stdout = typeof execErr.stdout === "string" ? execErr.stdout.trim() : "";
+        if (stdout) {
+          try {
+            const parsed = JSON.parse(stdout) as EnsureReadyResult;
+            if (options.isAuto) this.lastAutoStartFailureAt = Date.now();
+            this.restAvailabilityCache = null;
+            return parsed;
+          } catch {
+            /* fall through to structured error */
+          }
+        }
+        if (options.isAuto) {
+          this.lastAutoStartFailureAt = Date.now();
+        }
+        this.restAvailabilityCache = null;
+        return {
+          ok: false,
+          action: "ready_cmd_failed",
+          error:
+            execErr.code === "ENOENT"
+              ? `Ready launcher command not found: ${cmd}. Install it or set BURP_READY_CMD.`
+              : (execErr.stderr?.trim() || execErr.message || String(err)),
+        };
+      }
+    };
+
+    this.ensureReadyInFlight = runner().finally(() => {
+      this.ensureReadyInFlight = null;
+    });
+    return this.ensureReadyInFlight;
+  }
+
   /**
    * Executes a Burp REST API call when available (Burp Pro or Community + bridge).
+   * When autoStart is enabled (non-community editions), launches Burp via readyCmd
+   * and waits for proxy + bridge readiness before executing apiFn.
    * In "auto" or "community" edition, transparently falls back to `fallbackFn`
    * when the REST API port (:1337) is unreachable (standard Burp Community).
    */
@@ -235,11 +363,18 @@ export class BurpClient {
       if (!available) {
         return fallbackFn();
       }
-    }
-
-    if (this.config.edition === "auto") {
-      const available = await this.isRestApiAvailable();
-      if (!available) {
+    } else {
+      let available = await this.isRestApiAvailable();
+      if (!available && this.canAutoStartNow()) {
+        const ready = await this.ensureReady({ isAuto: true });
+        available = ready.ok || (await this.isRestApiAvailable(true));
+        if (!available && this.config.edition === "pro") {
+          throw new Error(
+            `Burp auto-start failed: ${ready.error ?? "proxy/bridge did not become ready"}`
+          );
+        }
+      }
+      if (!available && this.config.edition === "auto") {
         return fallbackFn();
       }
     }
@@ -281,6 +416,10 @@ export class BurpClient {
 
   get edition(): BurpEdition {
     return this.config.edition ?? "auto";
+  }
+
+  get autoStartEnabled(): boolean {
+    return this.config.autoStart === true;
   }
 
   get proxyTlsRejectUnauthorized(): boolean {

@@ -16,6 +16,16 @@ export interface BurpConfig {
   edition?: BurpEdition;
   /** Verify TLS certs when proxying HTTPS through Burp MITM (default: false) */
   proxyTlsRejectUnauthorized?: boolean;
+  /** Automatically launch Burp via readyCmd when REST/bridge (:1337) is unreachable (default: false) */
+  autoStart?: boolean;
+  /** Executable invoked by burp_ensure_ready and auto-start (default: "burpsuite-pro-ready") */
+  readyCmd?: string;
+  /** Optional default .burp project file passed to readyCmd */
+  projectFile?: string;
+  /** Readiness wait timeout in ms (default: 120000) */
+  startTimeoutMs?: number;
+  /** Launch Burp headless inside Xvfb when auto-starting (default: false) */
+  headless?: boolean;
 }
 
 // ── HTTP Primitives ──────────────────────────────────────────

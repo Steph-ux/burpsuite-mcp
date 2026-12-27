@@ -121,6 +121,7 @@ function loadConfig(): BurpConfig {
   const edition = (process.env.BURP_EDITION ?? "auto") as BurpEdition;
   const rejectUnauthorized =
     process.env.BURP_PROXY_TLS_REJECT_UNAUTHORIZED === "true";
+  const rawTimeoutMs = parseInt(process.env.BURP_START_TIMEOUT_MS ?? "120000", 10);
 
   return {
     host: process.env.BURP_HOST ?? "127.0.0.1",
@@ -132,6 +133,11 @@ function loadConfig(): BurpConfig {
       : "auto",
     edition: ["auto", "community", "pro"].includes(edition) ? edition : "auto",
     proxyTlsRejectUnauthorized: rejectUnauthorized,
+    autoStart: process.env.BURP_AUTO_START === "true",
+    readyCmd: process.env.BURP_READY_CMD?.trim() || "burpsuite-pro-ready",
+    projectFile: process.env.BURP_PROJECT_FILE?.trim() || undefined,
+    startTimeoutMs: Number.isFinite(rawTimeoutMs) && rawTimeoutMs > 0 ? rawTimeoutMs : 120_000,
+    headless: process.env.BURP_HEADLESS === "true",
   };
 }
 
@@ -505,7 +511,7 @@ async function main(): Promise<void> {
     `BurpSuite MCP starting – proxy=${config.host}:${config.port}, rest=${config.host}:${config.apiPort}, edition=${config.edition}, ${authLabel}`
   );
   logger.info(
-    `Registered ${ALL_TOOLS.length} tools across 12 modules (proxy:9, scanner:9, repeater:6, intruder:6, spider:7, sitemap:10, extensions:12, decoder:3, comparer:3, report:1, session:3, pro:9)`
+    `Registered ${ALL_TOOLS.length} tools across 12 modules (proxy:9, scanner:9, repeater:6, intruder:6, spider:7, sitemap:10, extensions:13, decoder:3, comparer:3, report:1, session:3, pro:9)`
   );
 
   if (cli.transport === "http") {

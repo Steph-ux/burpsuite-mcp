@@ -2,7 +2,7 @@
 
 [![M8ven Verified](https://m8ven.ai/badge/mcp/steph-ux-burpsuite-mcp-avnhsz?variant=verified&v=983ec50aed80526f6b22bae9262edf20)](https://m8ven.ai/mcp/steph-ux-burpsuite-mcp-avnhsz?s=readme)
 
-A **Model Context Protocol (MCP)** server written in TypeScript that exposes **78 tools** across 12 modules to connect MCP-compatible AI clients (Antigravity, OpenCode, Claude Desktop) with **BurpSuite Community Edition** and **BurpSuite Professional** over `stdio` or **Streamable HTTP**.
+A **Model Context Protocol (MCP)** server written in TypeScript that exposes **79 tools** across 12 modules to connect MCP-compatible AI clients (Antigravity, OpenCode, Claude Desktop) with **BurpSuite Community Edition** and **BurpSuite Professional** over `stdio` or **Streamable HTTP**.
 
 ---
 
@@ -20,14 +20,14 @@ A **Model Context Protocol (MCP)** server written in TypeScript that exposes **7
   - [Antigravity (`agy`)](#antigravity-agy)
   - [OpenCode](#opencode)
   - [Claude Desktop](#claude-desktop)
-- [Available Tools (78)](#available-tools-78)
+- [Available Tools (79)](#available-tools-79)
   - [Proxy (9)](#proxy-9)
   - [Scanner (9)](#scanner-9)
   - [Repeater (6)](#repeater-6)
   - [Intruder (6)](#intruder-6)
   - [Spider (7)](#spider-7)
   - [Sitemap & Scope (10)](#sitemap--scope-10)
-  - [Extensions & Core (12)](#extensions--core-12)
+  - [Extensions & Core (13)](#extensions--core-13)
   - [Decoder (3)](#decoder-3)
   - [Comparer (3)](#comparer-3)
   - [Report (1)](#report-1)
@@ -45,7 +45,7 @@ A **Model Context Protocol (MCP)** server written in TypeScript that exposes **7
 `burpsuite-mcp` communicates over `stdio` or **Streamable HTTP** (`--http`) using `@modelcontextprotocol/sdk` and adapts automatically to the BurpSuite edition running locally:
 
 - **BurpSuite Professional + Full Pro Bridge ([`burpsuite-mcp-bridge.jar`](./burp-extension/burpsuite-mcp-bridge.jar) / Montoya Java API)**:
-  - PortSwigger's built-in `:1337` REST API only exposes basic scan tasks and KB definitions. Loading [`burp-extension/burpsuite-mcp-bridge.jar`](./burp-extension/burpsuite-mcp-bridge.jar) (or the Jython bridge [`burp_mcp_bridge.py`](./burp-extension/burp_mcp_bridge.py) v0.3) unlocks **all 78 tools** over `:1337`, including Crawl + Active Audit scans, **Burp Collaborator OAST**, **WebSocket proxy history**, **BChecks** and **Bambda** import, **Intruder UI (`§marker§`)** and **Organizer** integration, live Proxy Intercept & Match/Replace, Sitemap, Scope, and Task Execution Engine control.
+  - PortSwigger's built-in `:1337` REST API only exposes basic scan tasks and KB definitions. Loading [`burp-extension/burpsuite-mcp-bridge.jar`](./burp-extension/burpsuite-mcp-bridge.jar) (or the Jython bridge [`burp_mcp_bridge.py`](./burp-extension/burp_mcp_bridge.py) v0.3) unlocks **all 79 tools** over `:1337`, including Crawl + Active Audit scans, **Burp Collaborator OAST**, **WebSocket proxy history**, **BChecks** and **Bambda** import, **Intruder UI (`§marker§`)** and **Organizer** integration, live Proxy Intercept & Match/Replace, Sitemap, Scope, and Task Execution Engine control.
 - **BurpSuite Community Edition (Standalone or Jython/Montoya Bridge)**:
   - **Standalone mode** (zero Burp extensions required): routes Repeater, Intruder, and local Spider HTTP/HTTPS traffic through the Burp Proxy (`127.0.0.1:8080`), automatically handles Burp's local MITM TLS certificate, maintains an in-memory proxy history, sitemap, and scope, and performs 11 passive security checks.
   - **Live GUI Bridge mode**: load [`burp-extension/burpsuite-mcp-bridge.jar`](./burp-extension/burpsuite-mcp-bridge.jar) (no Jython needed) or [`burp-extension/burp_mcp_bridge.py`](./burp-extension/burp_mcp_bridge.py) to control live GUI Proxy History, Intercept, Match & Replace, Target Sitemap/Scope, Repeater tabs, and JSON config on port `1337`.
@@ -134,6 +134,11 @@ cp .env.example .env
 | `BURP_API_KEY` | `""` | Optional API key. Leave empty for Community Edition or unauthenticated REST API |
 | `BURP_API_KEY_MODE` | `auto` | `auto`, `path` (`/<key>/v0.1/...`), or `header` (`X-Burp-Api-Token` / `API-KEY` / `Authorization`) |
 | `BURP_EDITION` | `auto` | `auto` (REST when `:1337` is reachable, local fallback otherwise), `community`, or `pro` |
+| `BURP_AUTO_START` | `false` | If `true` (non-`community` modes), invoke `BURP_READY_CMD` automatically when `:1337` is unreachable and wait until proxy + bridge are ready |
+| `BURP_READY_CMD` | `burpsuite-pro-ready` | Launcher command invoked by `burp_ensure_ready` and auto-start |
+| `BURP_PROJECT_FILE` | `""` | Optional `.burp` project file passed via `--project-file` when auto-starting |
+| `BURP_START_TIMEOUT_MS` | `120000` | Maximum wait timeout in milliseconds for auto-start readiness |
+| `BURP_HEADLESS` | `false` | Launch Burp inside a private `Xvfb` display when auto-starting |
 | `BURP_PROXY_TLS_REJECT_UNAUTHORIZED` | `false` | Set to `true` only if Burp's CA certificate is installed in Node's trust store |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` (all logs are written exclusively to `stderr`) |
 | `MCP_TRANSPORT` | `stdio` | Transport mode (`stdio` or `http`) |
@@ -232,7 +237,7 @@ A template is provided in [`claude_desktop_config.json`](./claude_desktop_config
 
 ---
 
-## Available Tools (78)
+## Available Tools (79)
 
 ### Proxy (9)
 
@@ -311,7 +316,7 @@ A template is provided in [`claude_desktop_config.json`](./claude_desktop_config
 | `sitemap_clear` | Clear the sitemap (or local MCP sitemap cache in Community mode) |
 | `sitemap_get_technologies` | Fingerprint server software, languages, frameworks, and CMSes from response headers |
 
-### Extensions & Core (12)
+### Extensions & Core (13)
 
 | Tool | Description |
 |---|---|
@@ -327,6 +332,7 @@ A template is provided in [`claude_desktop_config.json`](./claude_desktop_config
 | `burp_update_configuration` | Apply a partial or full BurpSuite configuration JSON object |
 | `burp_save_state` | Export BurpSuite Pro project state to `file_path` |
 | `burp_send_to_repeater` | Send a Proxy history item (`proxy_history_id`) to a Burp Repeater UI tab |
+| `burp_ensure_ready` | Idempotently launch BurpSuite Pro via `BURP_READY_CMD` (`--project-file`) and wait until both `:8080` and Montoya bridge `:1337` are ready |
 
 ### Decoder (3)
 
@@ -482,7 +488,7 @@ get_scan_issues({ "task_id": "1" })
 +---------------------------------+---------------------------------+
                                   | MCP JSON-RPC (stdio or --http)
 +---------------------------------v---------------------------------+
-|                     src/index.ts (78 tools)                       |
+|                     src/index.ts (79 tools)                       |
 |  +---------+ +---------+ +----------+ +----------+ +----------+   |
 |  |  proxy  | | scanner | | repeater | | intruder | |  spider  |   |
 |  +---------+ +---------+ +----------+ +----------+ +----------+   |

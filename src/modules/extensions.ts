@@ -476,6 +476,61 @@ const burp_send_to_repeater: McpTool = {
   },
 };
 
+// 13. burp_ensure_ready ──────────────────────────────────────
+
+const burp_ensure_ready: McpTool = {
+  name: 'burp_ensure_ready',
+  description:
+    'Ensure Burp Suite Professional is launched, past the startup wizard (using --project-file), ' +
+    'and fully ready with both the Proxy listener (:8080) and Montoya Full Pro Bridge (:1337) responding. ' +
+    'Safe and idempotent: returns immediately if Burp is already ready.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      project_file: {
+        type: 'string',
+        description: 'Optional path to a .burp project file (overrides BURP_PROJECT_FILE).',
+      },
+      headless: {
+        type: 'boolean',
+        description: 'Launch Burp Pro inside a private Xvfb virtual display even if DISPLAY is set (default: false).',
+      },
+      cleanup_stuck: {
+        type: 'boolean',
+        description: 'Terminate bare Burp Pro wizard instances stuck without --project-file when ports are closed (default: false).',
+      },
+      timeout_ms: {
+        type: 'number',
+        default: 120000,
+        description: 'Maximum time in milliseconds to wait until proxy and bridge are both ready (default: 120000).',
+      },
+      no_launch: {
+        type: 'boolean',
+        description: 'Only check/wait for readiness without starting a new Burp process (default: false).',
+      },
+    },
+    required: [],
+  },
+  async handler(args, burpClient) {
+    if (args.project_file !== undefined && (typeof args.project_file !== 'string' || !args.project_file.trim())) {
+      throw new Error('Invalid project_file: must be a non-empty string path.');
+    }
+    for (const flag of ['headless', 'cleanup_stuck', 'no_launch'] as const) {
+      if (args[flag] !== undefined && typeof args[flag] !== 'boolean') {
+        throw new Error(`Invalid ${flag} (${String(args[flag])}): must be a boolean.`);
+      }
+    }
+    const timeoutMs = assertPositiveInt(args.timeout_ms, 'timeout_ms', 120_000);
+    return burpClient.ensureReady({
+      projectFile: typeof args.project_file === 'string' ? args.project_file.trim() : undefined,
+      headless: args.headless as boolean | undefined,
+      cleanupStuck: args.cleanup_stuck as boolean | undefined,
+      noLaunch: args.no_launch as boolean | undefined,
+      timeoutMs,
+    });
+  },
+};
+
 // ============================================================
 // Exported tool array
 // ============================================================
@@ -493,4 +548,5 @@ export const EXTENSIONS_TOOLS: McpTool[] = [
   burp_update_configuration,
   burp_save_state,
   burp_send_to_repeater,
+  burp_ensure_ready,
 ];

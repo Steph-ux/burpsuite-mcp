@@ -87,7 +87,7 @@ afterEach(async () => {
 });
 
 describe("MCP server end-to-end (stdio & Streamable HTTP)", () => {
-  it("exposes 78 valid unique tools and runs full Community workflow over stdio", async () => {
+  it("exposes 79 valid unique tools and runs full Community workflow over stdio", async () => {
     const target = http.createServer((req, res) => {
       if (req.url === "/login") {
         res.writeHead(200, {
@@ -149,8 +149,8 @@ describe("MCP server end-to-end (stdio & Streamable HTTP)", () => {
 
     const list = await mcp.rpc("tools/list", {});
     const tools = list.result.tools;
-    assert.equal(tools.length, 78);
-    assert.equal(new Set(tools.map((t) => t.name)).size, 78);
+    assert.equal(tools.length, 79);
+    assert.equal(new Set(tools.map((t) => t.name)).size, 79);
     for (const t of tools) {
       assert.equal(t.inputSchema.type, "object", `${t.name} must have object schema`);
     }
@@ -317,7 +317,7 @@ describe("MCP server end-to-end (stdio & Streamable HTTP)", () => {
 
     assert.ok(proxyHits >= 4);
     assert.equal(mcp.getOut().trim(), "");
-    assert.ok(mcp.getErr().includes("Registered 78 tools"));
+    assert.ok(mcp.getErr().includes("Registered 79 tools"));
   });
 
   it("supports Burp Pro path API key mode over stdio", async () => {
@@ -744,7 +744,7 @@ describe("MCP server end-to-end (stdio & Streamable HTTP)", () => {
     const health = await fetch(`http://127.0.0.1:${httpPort}/health`);
     assert.equal(health.status, 200);
     const healthJson = await health.json();
-    assert.equal(healthJson.tools, 78);
+    assert.equal(healthJson.tools, 79);
 
     const unauth = await fetch(`http://127.0.0.1:${httpPort}/mcp`, {
       method: "POST",
@@ -767,7 +767,7 @@ describe("MCP server end-to-end (stdio & Streamable HTTP)", () => {
     await client.connect(transport);
 
     const list = await client.listTools();
-    assert.equal(list.tools.length, 78);
+    assert.equal(list.tools.length, 79);
 
     const hashRes = await client.callTool({
       name: "decoder_hash",
