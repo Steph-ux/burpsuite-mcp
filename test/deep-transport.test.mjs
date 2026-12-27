@@ -85,10 +85,10 @@ it("deep: isolated HTTP transport error paths and MCP contracts", async t => {
     await client.close();
   });
   await client.connect(transport);
-  await t.test("all 79 tools have unique names and object schemas", async () => {
+  await t.test("all 93 tools have unique names and object schemas", async () => {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 79);
-    assert.equal(new Set(tools.map(tool => tool.name)).size, 79);
+    assert.equal(tools.length, 93);
+    assert.equal(new Set(tools.map(tool => tool.name)).size, 93);
     assert.ok(tools.every(tool => tool.inputSchema.type === "object"));
   });
   await t.test("unknown tool returns JSON-RPC error", async () => {

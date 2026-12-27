@@ -38,6 +38,7 @@ import { COMPARER_TOOLS } from "./modules/comparer.js";
 import { REPORT_TOOLS } from "./modules/report.js";
 import { SESSION_TOOLS } from "./modules/session.js";
 import { PRO_TOOLS } from "./modules/pro.js";
+import { POWER_TOOLS } from "./modules/power.js";
 
 // ── Tool shape ────────────────────────────────────────────────────────────────
 
@@ -65,6 +66,7 @@ const ALL_TOOLS: McpTool[] = [
   ...REPORT_TOOLS,
   ...SESSION_TOOLS,
   ...PRO_TOOLS,
+  ...POWER_TOOLS,
 ];
 
 /** Fast lookup: tool name → handler entry */
@@ -511,7 +513,7 @@ async function main(): Promise<void> {
     `BurpSuite MCP starting – proxy=${config.host}:${config.port}, rest=${config.host}:${config.apiPort}, edition=${config.edition}, ${authLabel}`
   );
   logger.info(
-    `Registered ${ALL_TOOLS.length} tools across 12 modules (proxy:9, scanner:9, repeater:6, intruder:6, spider:7, sitemap:10, extensions:13, decoder:3, comparer:3, report:1, session:3, pro:9)`
+    `Registered ${ALL_TOOLS.length} tools across 13 modules (proxy:9, scanner:9, repeater:6, intruder:6, spider:7, sitemap:10, extensions:13, decoder:3, comparer:3, report:1, session:3, pro:9, power:14)`
   );
 
   if (cli.transport === "http") {

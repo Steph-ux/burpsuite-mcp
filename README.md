@@ -2,7 +2,7 @@
 
 [![M8ven Verified](https://m8ven.ai/badge/mcp/steph-ux-burpsuite-mcp-avnhsz?variant=verified&v=983ec50aed80526f6b22bae9262edf20)](https://m8ven.ai/mcp/steph-ux-burpsuite-mcp-avnhsz?s=readme)
 
-A **Model Context Protocol (MCP)** server written in TypeScript that exposes **79 tools** across 12 modules to connect MCP-compatible AI clients (Antigravity, OpenCode, Claude Desktop) with **BurpSuite Community Edition** and **BurpSuite Professional** over `stdio` or **Streamable HTTP**.
+A **Model Context Protocol (MCP)** server written in TypeScript that exposes **93 tools** across 13 modules to connect MCP-compatible AI clients (Antigravity, OpenCode, Claude Desktop) with **BurpSuite Community Edition** and **BurpSuite Professional** over `stdio` or **Streamable HTTP**.
 
 ---
 
@@ -20,7 +20,7 @@ A **Model Context Protocol (MCP)** server written in TypeScript that exposes **7
   - [Antigravity (`agy`)](#antigravity-agy)
   - [OpenCode](#opencode)
   - [Claude Desktop](#claude-desktop)
-- [Available Tools (79)](#available-tools-79)
+- [Available Tools (93)](#available-tools-93)
   - [Proxy (9)](#proxy-9)
   - [Scanner (9)](#scanner-9)
   - [Repeater (6)](#repeater-6)
@@ -33,6 +33,7 @@ A **Model Context Protocol (MCP)** server written in TypeScript that exposes **7
   - [Report (1)](#report-1)
   - [Session Persistence (3)](#session-persistence-3)
   - [Pro & Montoya Bridge (9)](#pro--montoya-bridge-9)
+  - [Montoya Power Features (14)](#montoya-power-features-14)
 - [Usage Examples](#usage-examples)
 - [Architecture](#architecture)
 - [Troubleshooting](#troubleshooting)
@@ -45,7 +46,7 @@ A **Model Context Protocol (MCP)** server written in TypeScript that exposes **7
 `burpsuite-mcp` communicates over `stdio` or **Streamable HTTP** (`--http`) using `@modelcontextprotocol/sdk` and adapts automatically to the BurpSuite edition running locally:
 
 - **BurpSuite Professional + Full Pro Bridge ([`burpsuite-mcp-bridge.jar`](./burp-extension/burpsuite-mcp-bridge.jar) / Montoya Java API)**:
-  - PortSwigger's built-in `:1337` REST API only exposes basic scan tasks and KB definitions. Loading [`burp-extension/burpsuite-mcp-bridge.jar`](./burp-extension/burpsuite-mcp-bridge.jar) (or the Jython bridge [`burp_mcp_bridge.py`](./burp-extension/burp_mcp_bridge.py) v0.3) unlocks **all 79 tools** over `:1337`, including Crawl + Active Audit scans, **Burp Collaborator OAST**, **WebSocket proxy history**, **BChecks** and **Bambda** import, **Intruder UI (`§marker§`)** and **Organizer** integration, live Proxy Intercept & Match/Replace, Sitemap, Scope, and Task Execution Engine control.
+  - PortSwigger's built-in `:1337` REST API only exposes basic scan tasks and KB definitions. Loading [`burp-extension/burpsuite-mcp-bridge.jar`](./burp-extension/burpsuite-mcp-bridge.jar) (or the Jython bridge [`burp_mcp_bridge.py`](./burp-extension/burp_mcp_bridge.py) v0.3) unlocks **all 93 tools** over `:1337`, including native HTTP/2 & `RequestExecutionEngine` batch/race-condition execution, Cookie Jar, SiteMap/Issue injection, active WebSockets, native HTML/XML reports, Crawl + Active Audit scans, **Burp Collaborator OAST**, **WebSocket proxy history**, **BChecks** and **Bambda** import, **Intruder UI (`§marker§`)** and **Organizer** integration, live Proxy Intercept & Match/Replace, Sitemap, Scope, and Task Execution Engine control.
 - **BurpSuite Community Edition (Standalone or Jython/Montoya Bridge)**:
   - **Standalone mode** (zero Burp extensions required): routes Repeater, Intruder, and local Spider HTTP/HTTPS traffic through the Burp Proxy (`127.0.0.1:8080`), automatically handles Burp's local MITM TLS certificate, maintains an in-memory proxy history, sitemap, and scope, and performs 11 passive security checks.
   - **Live GUI Bridge mode**: load [`burp-extension/burpsuite-mcp-bridge.jar`](./burp-extension/burpsuite-mcp-bridge.jar) (no Jython needed) or [`burp-extension/burp_mcp_bridge.py`](./burp-extension/burp_mcp_bridge.py) to control live GUI Proxy History, Intercept, Match & Replace, Target Sitemap/Scope, Repeater tabs, and JSON config on port `1337`.
@@ -237,7 +238,7 @@ A template is provided in [`claude_desktop_config.json`](./claude_desktop_config
 
 ---
 
-## Available Tools (79)
+## Available Tools (93)
 
 ### Proxy (9)
 
@@ -378,6 +379,25 @@ A template is provided in [`claude_desktop_config.json`](./claude_desktop_config
 | `burp_import_bambda` | Import a Bambda filter/custom-action script into Burp Suite |
 | `burp_task_engine` | Inspect or set Burp Suite's global Task Execution Engine (`RUNNING` / `PAUSED`) |
 
+### Montoya Power Features (14)
+
+| Tool | Description |
+|---|---|
+| `http_send_native` | Send a single HTTP request via Burp's native Montoya HTTP stack (`AUTO`, `HTTP_1`, `HTTP_2`, `HTTP_2_IGNORE_ALPN`, SNI, connection reuse, Burp sessions/macros) |
+| `http_engine_batch` | Execute a high-concurrency batch or race-condition burst (up to 500 requests) via Montoya `RequestExecutionEngine` |
+| `cookies_list` | List cookies in Burp's native Cookie Jar (optional `domain` substring filter) |
+| `cookies_set` | Add or update a cookie directly inside Burp's native Cookie Jar |
+| `sitemap_add_item` | Inject a request/response item (with optional notes and highlight color) into Burp's live Target SiteMap |
+| `scanner_add_issue` | Add a custom `AuditIssue` directly into Burp Pro's live SiteMap / Issues dashboard |
+| `proxy_annotate_item` | Set notes/comment and/or highlight color on an existing Proxy HTTP history item by numeric `id` |
+| `ws_connect` | Open an active WebSocket connection via Burp's Montoya WebSockets API and buffer frames |
+| `ws_send` | Send a text or base64-encoded binary frame on an active WebSocket session |
+| `ws_get_messages` | Read buffered text/binary frames from an active WebSocket session (`since`, `limit`, `clear`) |
+| `ws_manage` | List active extension WebSocket sessions or close one by `session_id` |
+| `scanner_generate_report` | Generate Burp Pro's native HTML or XML scan report via `api.scanner().generateReport()` |
+| `burp_user_options` | Export or update Burp Suite user-level options JSON |
+| `burp_shutdown` | Gracefully shut down the running Burp Suite instance via `api.burpSuite().shutdown()` |
+
 ---
 
 ## Usage Examples
@@ -488,7 +508,7 @@ get_scan_issues({ "task_id": "1" })
 +---------------------------------+---------------------------------+
                                   | MCP JSON-RPC (stdio or --http)
 +---------------------------------v---------------------------------+
-|                     src/index.ts (79 tools)                       |
+|                     src/index.ts (93 tools)                       |
 |  +---------+ +---------+ +----------+ +----------+ +----------+   |
 |  |  proxy  | | scanner | | repeater | | intruder | |  spider  |   |
 |  +---------+ +---------+ +----------+ +----------+ +----------+   |

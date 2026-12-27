@@ -37,6 +37,7 @@ public final class MontoyaBridgeExtension implements BurpExtension {
     private MontoyaApi api;
     private ProxyManager proxyMgr;
     private ProFeaturesManager proMgr;
+    private MontoyaPowerFeaturesManager powerMgr;
     private HttpServer server;
     private String apiKey = "";
     private final List<String> outputLog = new CopyOnWriteArrayList<>();
@@ -53,6 +54,7 @@ public final class MontoyaBridgeExtension implements BurpExtension {
         api.extension().setName(BRIDGE_NAME);
         this.proxyMgr = new ProxyManager(api);
         this.proMgr = new ProFeaturesManager(api);
+        this.powerMgr = new MontoyaPowerFeaturesManager(api);
 
         api.proxy().registerRequestHandler(proxyMgr);
         api.proxy().registerResponseHandler(proxyMgr);
@@ -82,6 +84,7 @@ public final class MontoyaBridgeExtension implements BurpExtension {
             log("[" + BRIDGE_NAME + "] Unloading...");
             if (proxyMgr != null) proxyMgr.releaseAll();
             if (proMgr != null) proMgr.shutdown();
+            if (powerMgr != null) powerMgr.shutdown();
             if (server != null) server.stop(0);
         });
     }
@@ -213,6 +216,23 @@ public final class MontoyaBridgeExtension implements BurpExtension {
                     "returned", page.size(),
                     "messages", page
                 ));
+                return;
+            }
+
+            if ("GET".equals(method) && path.startsWith("/v0.1/proxy/history/") && path.endsWith("/annotations")) {
+                throw new IllegalArgumentException("Use PUT for /v0.1/proxy/history/{id}/annotations");
+            }
+
+            if ("PUT".equals(method) && path.matches("/v0\\.1/proxy/history/[0-9]+/annotations")) {
+                String[] parts = path.split("/");
+                int targetId = BridgeSupport.optionalInt(parts[4], "id");
+                Map<String, Object> body = BridgeSupport.readJsonBody(exchange);
+                Map<String, Object> res = powerMgr.annotateProxyItem(targetId, body);
+                if (res == null) {
+                    BridgeSupport.sendJson(exchange, 404, Map.of("error", "Proxy history item not found"));
+                } else {
+                    BridgeSupport.sendJson(exchange, 200, res);
+                }
                 return;
             }
 
@@ -680,6 +700,84 @@ public final class MontoyaBridgeExtension implements BurpExtension {
             if ("DELETE".equals(method) && ("/v0.1/extensions/" + BRIDGE_ID).equals(path)) {
                 BridgeSupport.sendJson(exchange, 200, Map.of("unloading", true, "id", BRIDGE_ID));
                 api.extension().unload();
+                return;
+            }
+
+            // ── Power Montoya Features (HTTP/2, Engine, Cookies, SiteMap/Issue Add, Active WS, Native Report, User Options, Shutdown) ──
+            if ("POST".equals(method) && "/v0.1/http/send".equals(path)) {
+                BridgeSupport.sendJson(exchange, 200, powerMgr.httpSend(BridgeSupport.readJsonBody(exchange)));
+                return;
+            }
+            if ("POST".equals(method) && "/v0.1/http/engine/send".equals(path)) {
+                BridgeSupport.sendJson(exchange, 200, powerMgr.requestEngineSend(BridgeSupport.readJsonBody(exchange)));
+                return;
+            }
+            if ("GET".equals(method) && "/v0.1/http/cookies".equals(path)) {
+                BridgeSupport.sendJson(exchange, 200, powerMgr.listCookies(query.get("domain")));
+                return;
+            }
+            if ("POST".equals(method) && "/v0.1/http/cookies".equals(path)) {
+                BridgeSupport.sendJson(exchange, 200, powerMgr.setCookie(BridgeSupport.readJsonBody(exchange)));
+                return;
+            }
+            if ("POST".equals(method) && "/v0.1/target/sitemap".equals(path)) {
+                BridgeSupport.sendJson(exchange, 201, powerMgr.addSiteMapItem(BridgeSupport.readJsonBody(exchange)));
+                return;
+            }
+            if ("POST".equals(method) && "/v0.1/scanner/issues".equals(path)) {
+                BridgeSupport.sendJson(exchange, 201, powerMgr.addScannerIssue(BridgeSupport.readJsonBody(exchange)));
+                return;
+            }
+            if ("POST".equals(method) && "/v0.1/scanner/report".equals(path)) {
+                BridgeSupport.sendJson(exchange, 200, powerMgr.generateNativeReport(BridgeSupport.readJsonBody(exchange)));
+                return;
+            }
+            if ("POST".equals(method) && "/v0.1/websockets/connect".equals(path)) {
+                BridgeSupport.sendJson(exchange, 200, powerMgr.wsConnect(BridgeSupport.readJsonBody(exchange)));
+                return;
+            }
+            if ("GET".equals(method) && "/v0.1/websockets".equals(path)) {
+                BridgeSupport.sendJson(exchange, 200, powerMgr.wsList());
+                return;
+            }
+            if ("POST".equals(method) && path.matches("/v0\\.1/websockets/[^/]+/send")) {
+                String sessionId = path.split("/")[3];
+                Map<String, Object> res = powerMgr.wsSend(sessionId, BridgeSupport.readJsonBody(exchange));
+                if (res == null) BridgeSupport.sendJson(exchange, 404, Map.of("error", "WebSocket session not found"));
+                else BridgeSupport.sendJson(exchange, 200, res);
+                return;
+            }
+            if ("GET".equals(method) && path.matches("/v0\\.1/websockets/[^/]+/messages")) {
+                String sessionId = path.split("/")[3];
+                Integer sinceObj = BridgeSupport.parseNonNegativeIntParam(query, "since");
+                Integer limitObj = BridgeSupport.parsePositiveIntParam(query, "limit");
+                int since = sinceObj != null ? sinceObj : 0;
+                int limit = limitObj != null ? limitObj : 100;
+                boolean clear = "true".equalsIgnoreCase(query.getOrDefault("clear", "false"));
+                Map<String, Object> res = powerMgr.wsMessages(sessionId, since, limit, clear);
+                if (res == null) BridgeSupport.sendJson(exchange, 404, Map.of("error", "WebSocket session not found"));
+                else BridgeSupport.sendJson(exchange, 200, res);
+                return;
+            }
+            if ("DELETE".equals(method) && path.matches("/v0\\.1/websockets/[^/]+")) {
+                String sessionId = path.split("/")[3];
+                Map<String, Object> res = powerMgr.wsClose(sessionId);
+                if (res == null) BridgeSupport.sendJson(exchange, 404, Map.of("error", "WebSocket session not found"));
+                else BridgeSupport.sendJson(exchange, 200, res);
+                return;
+            }
+            if ("GET".equals(method) && "/v0.1/burp/user_options".equals(path)) {
+                BridgeSupport.sendJson(exchange, 200, powerMgr.getUserOptions());
+                return;
+            }
+            if ("PUT".equals(method) && "/v0.1/burp/user_options".equals(path)) {
+                BridgeSupport.sendJson(exchange, 200, powerMgr.updateUserOptions(BridgeSupport.readBodyString(exchange)));
+                return;
+            }
+            if ("POST".equals(method) && "/v0.1/burp/shutdown".equals(path)) {
+                String rawBody = BridgeSupport.readBodyString(exchange);
+                Map<String, Object> body = (rawBody == null || rawBody.isBlank()) ? Map.of() : JsonCodec.parseStrictObject(rawBody);
+                BridgeSupport.sendJson(exchange, 200, powerMgr.scheduleShutdown(body));
                 return;
             }
 
